@@ -8,8 +8,8 @@
 // ask your configured AI model for a clearly-labelled estimate to sanity-check.
 
 import type { AreaUnit, Property, Store } from './types'
-import { accountBalanceOn, balanceToBase } from './selectors'
-import { todayISO } from './dates'
+import { accountBalanceOn, balanceToBase, flowsInRange } from './selectors'
+import { addMonths, monthEndISO, monthKey, todayISO, trailingYear } from './dates'
 
 export const AREA_UNITS: { key: AreaUnit; label: string }[] = [
   { key: 'sqft', label: 'sq ft' },
@@ -39,10 +39,14 @@ export interface PropertyPerformance {
   equity: number
   /** Owed as a fraction of value. */
   ltv?: number
-  /** Rent booked over the last 12 months, in base currency. */
+  /** Rent at a yearly rate, in base currency. */
   annualRent: number
-  /** Property costs over the last 12 months (excluding mortgage principal). */
+  /** Running costs at a yearly rate, excluding the mortgage principal repaid. */
   annualCosts: number
+  /** Mortgage principal repaid at a yearly rate. It builds equity, so it is not a cost. */
+  annualPrincipal: number
+  /** Months of records behind the yearly figures. Under 12 they are scaled up; 0 means none. */
+  runningMonths: number
   /** Annual rent as a fraction of current value. */
   grossYield?: number
   /** Rent less costs, as a fraction of current value. */
@@ -59,12 +63,72 @@ function monthsBetween(aISO: string, bISO: string): number {
   return (by - ay) * 12 + (bm - am)
 }
 
+export interface PropertyRunning {
+  annualRent: number
+  annualCosts: number
+  annualPrincipal: number
+  months: number
+}
+
+/** A category named like this inside a property's expense group is the loan payment. */
+const LOAN_PAYMENT = /mortgage|home loan|housing loan|loan repayment|\bemi\b/i
+
 /**
- * Roll a property up into investment terms. `annualRent` / `annualCosts` come from the
- * caller because they depend on the selected date range logic already in selectors.
+ * Rent and running costs at a yearly rate, from up to twelve whole months of the
+ * property's own records. A property bought four months ago is scaled up from four
+ * months instead of having four months of rent read as a year's.
+ *
+ * The mortgage payment booked under the property is part interest, part principal.
+ * Only the interest is a cost; the principal comes straight back as equity. What was
+ * repaid is read off the mortgage account's balance and taken out, never by more than
+ * the payments that can be seen among the property's costs.
  */
-export function propertyPerformance(store: Store, p: Property, annualRent: number, annualCosts: number): PropertyPerformance {
-  const today = todayISO()
+export function propertyRunning(store: Store, p: Property, today: string = todayISO()): PropertyRunning {
+  const none: PropertyRunning = { annualRent: 0, annualCosts: 0, annualPrincipal: 0, months: 0 }
+  if (!p.incomeCategoryId && !p.expenseGroupId) return none
+  const categories = new Map(store.categories.map((c) => [c.id, c]))
+  const kindOf = (categoryId: string | undefined): 'rent' | 'cost' | null => {
+    if (!categoryId) return null
+    if (p.incomeCategoryId && categoryId === p.incomeCategoryId) return 'rent'
+    return p.expenseGroupId && categories.get(categoryId)?.groupId === p.expenseGroupId ? 'cost' : null
+  }
+
+  let first: string | undefined
+  for (const f of flowsInRange(store, { start: '1900-01-01', end: today })) {
+    if (kindOf(f.categoryId) && (first === undefined || f.date < first)) first = f.date
+  }
+  const window = trailingYear(first, today)
+  if (!window) return none
+
+  const mortgage = p.mortgageAccountId ? store.accounts.find((a) => a.id === p.mortgageAccountId) : undefined
+  let rent = 0
+  let costs = 0
+  let payments = 0
+  for (const f of flowsInRange(store, window.range)) {
+    const kind = kindOf(f.categoryId)
+    if (kind === 'rent') rent += f.base
+    else if (kind === 'cost') {
+      costs -= f.base
+      const lender = mortgage?.institution
+      if (mortgage && ((lender && f.merchant === lender) || LOAN_PAYMENT.test(categories.get(f.categoryId!)?.name ?? ''))) payments -= f.base
+    }
+  }
+
+  let principal = 0
+  if (mortgage && payments > 0) {
+    const before = monthEndISO(addMonths(monthKey(window.range.start), -1))
+    const owedBefore = -balanceToBase(store, mortgage, accountBalanceOn(store, mortgage, before))
+    const owedAfter = -balanceToBase(store, mortgage, accountBalanceOn(store, mortgage, window.range.end))
+    principal = Math.max(0, Math.min(payments, owedBefore - owedAfter))
+  }
+
+  const scale = 12 / window.months
+  return { annualRent: rent * scale, annualCosts: Math.max(0, costs - principal) * scale, annualPrincipal: principal * scale, months: window.months }
+}
+
+/** Roll a property up into investment terms. */
+export function propertyPerformance(store: Store, p: Property, today: string = todayISO()): PropertyPerformance {
+  const { annualRent, annualCosts, annualPrincipal, months: runningMonths } = propertyRunning(store, p, today)
   const valAcc = p.valuationAccountId ? store.accounts.find((a) => a.id === p.valuationAccountId) : undefined
   const mortAcc = p.mortgageAccountId ? store.accounts.find((a) => a.id === p.mortgageAccountId) : undefined
 
@@ -89,6 +153,8 @@ export function propertyPerformance(store: Store, p: Property, annualRent: numbe
     ltv: value > 0 ? mortgageBalance / value : undefined,
     annualRent,
     annualCosts,
+    annualPrincipal,
+    runningMonths,
     grossYield: value > 0 ? annualRent / value : undefined,
     netYield: value > 0 ? (annualRent - annualCosts) / value : undefined,
     ratePerArea: p.area && p.area > 0 && value > 0 ? value / p.area : undefined,
@@ -137,7 +203,7 @@ export function valuationPrompt(p: Property, perf: PropertyPerformance, currency
   if (p.area) bits.push(`Area: ${p.area} ${areaUnitLabel(p.areaUnit)}`)
   if (p.purchasePrice) bits.push(`Bought for ${p.purchasePrice} ${currency}${p.purchaseDate ? ` on ${p.purchaseDate}` : ''}`)
   if (perf.value > 0) bits.push(`Last recorded value: ${Math.round(perf.value)} ${currency}${perf.valueAsOf ? ` (as of ${perf.valueAsOf})` : ''}`)
-  if (perf.annualRent > 0) bits.push(`Rent booked in the last 12 months: ${Math.round(perf.annualRent)} ${currency}`)
+  if (perf.annualRent > 0) bits.push(`Rent at a yearly rate: ${Math.round(perf.annualRent)} ${currency}`)
   if (inflationPct !== undefined) bits.push(`Local consumer inflation is about ${inflationPct.toFixed(1)}% a year`)
 
   return [

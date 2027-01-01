@@ -3,18 +3,13 @@ import { ChevronRight } from 'lucide-react'
 import { useScopedStore } from '../lib/profiles'
 import { useRange } from '../lib/range'
 import type { PLRow, RankRow, SankeyNode } from '../lib/selectors'
-import { flowsInRange, groupOfCategory, incomeRows, profitLoss, sankeyData, spendingRows } from '../lib/selectors'
+import { incomeRows, profitLoss, sankeyData, spendingRows } from '../lib/selectors'
+import type { Drill } from '../lib/drill'
+import { drillDown, sankeyDrill } from '../lib/drill'
 import { fmtMoney, fmtPct } from '../lib/format'
 import { Seg, BarList } from '../components/ui'
 import { SankeyChart } from '../components/SankeyChart'
 import { TxListModal } from '../components/TxListModal'
-import type { Transaction } from '../lib/types'
-
-type Crit =
-  | { kind: 'incomeCat'; id: string; title: string }
-  | { kind: 'group'; id: string; title: string }
-  | { kind: 'cat'; id: string; title: string }
-  | { kind: 'merchant'; id: string; title: string; side: 'income' | 'expense' }
 
 export default function CashFlowPage() {
   const store = useScopedStore()
@@ -23,43 +18,19 @@ export default function CashFlowPage() {
   const [grouping, setGrouping] = useState<'groups' | 'categories'>('groups')
   const [incMode, setIncMode] = useState<'categories' | 'merchants'>('categories')
   const [expMode, setExpMode] = useState<'groups' | 'categories' | 'merchants'>('groups')
-  const [crit, setCrit] = useState<Crit | null>(null)
+  const [crit, setCrit] = useState<Drill | null>(null)
 
   const sk = sankeyData(store, range, grouping)
   const pl = profitLoss(store, range)
   const inc = incomeRows(store, range, incMode)
   const exp = spendingRows(store, range, expMode)
 
-  const critTxs: Transaction[] = useMemo(() => {
-    if (!crit) return []
-    const out = new Map<string, Transaction>()
-    for (const f of flowsInRange(store, range)) {
-      const g = groupOfCategory(store, f.categoryId)
-      const kind = g ? g.kind : f.amount >= 0 ? 'income' : 'expense'
-      let match = false
-      switch (crit.kind) {
-        case 'incomeCat':
-          match = kind === 'income' && (crit.id === 'uncat_inc' ? !f.categoryId : f.categoryId === crit.id)
-          break
-        case 'group':
-          match = kind === 'expense' && (crit.id === 'uncat' ? !g : g?.id === crit.id)
-          break
-        case 'cat':
-          match = kind === 'expense' && (crit.id === 'uncat' ? !f.categoryId : f.categoryId === crit.id)
-          break
-        case 'merchant':
-          match = kind === crit.side && f.merchant === crit.id
-          break
-      }
-      if (match) out.set(f.tx.id, f.tx)
-    }
-    return [...out.values()].sort((a, b) => (a.date < b.date ? 1 : -1))
-  }, [crit, store, range])
+  const drilled = useMemo(() => (crit ? drillDown(store, range, crit) : null), [crit, store, range])
 
+  // The hub and savings have no transactions of their own, so they open nothing.
   const onNode = (n: SankeyNode) => {
-    if (n.side === 'hub' || n.id === 'savings') return
-    if (n.side === 'source') setCrit({ kind: 'incomeCat', id: n.id.slice(4), title: n.name })
-    else setCrit({ kind: grouping === 'groups' ? 'group' : 'cat', id: n.id.slice(4), title: n.name })
+    const d = sankeyDrill(n, grouping)
+    if (d) setCrit(d)
   }
 
   const onIncomeRow = (r: RankRow) =>
@@ -143,7 +114,7 @@ export default function CashFlowPage() {
         </div>
       </div>
 
-      {crit && <TxListModal title={crit.title} txs={critTxs} onClose={() => setCrit(null)} />}
+      {crit && drilled && <TxListModal title={crit.title} txs={drilled.txs} total={drilled.total} onClose={() => setCrit(null)} />}
     </>
   )
 }
@@ -198,7 +169,7 @@ function PLTable({ pl, onLeaf }: { pl: ReturnType<typeof profitLoss>; onLeaf: (r
         pl.expenses.children?.map((g) => (
           <GroupRows key={g.key} row={g} open={open} toggle={toggle} onLeaf={onLeaf} />
         ))}
-      <div className="plrow" style={{ cursor: 'default', background: '#fcfbf9' }}>
+      <div className="plrow" style={{ cursor: 'default', background: 'var(--hover)' }}>
         <span className="name" style={{ fontWeight: 650 }}>
           <span className="dot" style={{ background: pl.savings.color }} />
           Savings

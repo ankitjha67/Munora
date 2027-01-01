@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { Trash2, Plus, Search, Loader2, X } from 'lucide-react'
 import { useStore, useStoreCtx } from '../lib/store'
-import { useDebounced } from '../lib/hooks'
-import { searchSchemes } from '../lib/mf'
+import { useAsyncSearch } from '../lib/hooks'
+import { searchFunds } from '../lib/mf'
 import type { MfSearchResult } from '../lib/mf'
-import { PLAN_KINDS } from '../lib/plans'
+import { PLAN_KINDS, defaultPlanReturn } from '../lib/plans'
+import { monthlyInto } from '../lib/recurring'
+import { fmtMoney, percentInput } from '../lib/format'
+import { roundMoney } from '../lib/money'
 import { ACCOUNT_TYPE_LABEL } from '../lib/constants'
 import { DEFAULT_PROFILE_ID } from '../lib/types'
 import type { Plan, PlanFund, PlanKind } from '../lib/types'
 import { Drawer } from './ui'
-import { newId } from './TxDrawer'
+import { newId } from '../lib/ids'
 import { currentMonth } from '../lib/plans'
 
 /** Create or edit a goal, including which accounts and funds pay for it. */
@@ -22,7 +25,7 @@ export default function PlanEditor({ plan, onClose }: { plan: Plan | null; onClo
   const [target, setTarget] = useState(String(plan?.targetAmount ?? ''))
   const [targetDate, setTargetDate] = useState(plan?.targetDate ?? '')
   const [monthly, setMonthly] = useState(String(plan?.monthlyContribution ?? ''))
-  const [ret, setRet] = useState(plan?.expectedReturn !== undefined ? String(plan.expectedReturn * 100) : '')
+  const [ret, setRet] = useState(plan?.expectedReturn !== undefined ? percentInput(plan.expectedReturn) : '')
   const [profileId, setProfileId] = useState(plan?.profileId ?? '')
   const [accountIds, setAccountIds] = useState<string[]>(plan?.accountIds ?? [])
   const [funds, setFunds] = useState<PlanFund[]>(plan?.funds ?? [])
@@ -30,6 +33,9 @@ export default function PlanEditor({ plan, onClose }: { plan: Plan | null; onClo
   const [inflate, setInflate] = useState(!!plan?.inflateTarget)
 
   const toggleAccount = (id: string) => setAccountIds((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]))
+
+  // What the recurring investments on record put into the ticked accounts in an average month.
+  const recorded = roundMoney(monthlyInto(store, accountIds))
 
   const save = () => {
     const amount = Number(target) || 0
@@ -73,29 +79,29 @@ export default function PlanEditor({ plan, onClose }: { plan: Plan | null; onClo
       <div className="row between">
         <h3>{plan ? 'Edit goal' : 'New goal'}</h3>
         {plan && (
-          <button className="iconbtn" onClick={remove} title="Delete goal">
+          <button className="iconbtn" onClick={remove} title="Delete goal" aria-label="Delete goal">
             <Trash2 />
           </button>
         )}
       </div>
 
       <div className="field">
-        <label>Goal name</label>
-        <input className="control" value={name} onChange={(e) => setName(e.target.value)} placeholder="Riya's college fund" autoFocus />
+        <label htmlFor="plan-goal-name">Goal name</label>
+        <input id="plan-goal-name" className="control" value={name} onChange={(e) => setName(e.target.value)} placeholder="Riya's college fund" autoFocus />
       </div>
 
       <div className="row wrap" style={{ gap: 12 }}>
         <div className="field mt0" style={{ flex: '1 1 180px' }}>
-          <label>Type</label>
-          <select className="control" value={kind} onChange={(e) => setKind(e.target.value as PlanKind)}>
+          <label htmlFor="plan-type">Type</label>
+          <select id="plan-type" className="control" value={kind} onChange={(e) => setKind(e.target.value as PlanKind)}>
             {PLAN_KINDS.map((k) => (
               <option key={k.key} value={k.key}>{k.label}</option>
             ))}
           </select>
         </div>
         <div className="field mt0" style={{ flex: '1 1 160px' }}>
-          <label>Whose goal</label>
-          <select className="control" value={profileId} onChange={(e) => setProfileId(e.target.value)}>
+          <label htmlFor="plan-whose-goal">Whose goal</label>
+          <select id="plan-whose-goal" className="control" value={profileId} onChange={(e) => setProfileId(e.target.value)}>
             <option value="">Whole household</option>
             {store.profiles.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
@@ -106,20 +112,20 @@ export default function PlanEditor({ plan, onClose }: { plan: Plan | null; onClo
 
       <div className="row wrap" style={{ gap: 12 }}>
         <div className="field mt0" style={{ flex: '1 1 150px' }}>
-          <label>Target amount</label>
-          <input className="control" type="number" inputMode="decimal" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="2500000" />
+          <label htmlFor="plan-target-amount">Target amount</label>
+          <input id="plan-target-amount" className="control" type="number" inputMode="decimal" value={target} onChange={(e) => setTarget(e.target.value)} placeholder="2500000" />
         </div>
         <div className="field mt0" style={{ flex: '1 1 130px' }}>
-          <label>Needed by</label>
-          <input className="control" type="month" value={targetDate} min={currentMonth()} onChange={(e) => setTargetDate(e.target.value)} />
+          <label htmlFor="plan-needed-by">Needed by</label>
+          <input id="plan-needed-by" className="control" type="month" value={targetDate} min={currentMonth()} onChange={(e) => setTargetDate(e.target.value)} />
         </div>
         <div className="field mt0" style={{ flex: '1 1 130px' }}>
-          <label>Monthly saving</label>
-          <input className="control" type="number" inputMode="decimal" value={monthly} onChange={(e) => setMonthly(e.target.value)} placeholder="15000" />
+          <label htmlFor="plan-monthly-saving">Monthly saving</label>
+          <input id="plan-monthly-saving" className="control" type="number" inputMode="decimal" value={monthly} onChange={(e) => setMonthly(e.target.value)} placeholder="15000" />
         </div>
         <div className="field mt0" style={{ flex: '1 1 120px' }}>
-          <label>Return % / yr</label>
-          <input className="control" type="number" inputMode="decimal" value={ret} onChange={(e) => setRet(e.target.value)} placeholder={String(((store.settings.expectedReturn ?? 0.07) * 100).toFixed(0))} />
+          <label htmlFor="plan-return-yr">Return % / yr</label>
+          <input id="plan-return-yr" className="control" type="number" inputMode="decimal" value={ret} onChange={(e) => setRet(e.target.value)} placeholder={(defaultPlanReturn(store) * 100).toFixed(1)} />
         </div>
       </div>
 
@@ -151,13 +157,21 @@ export default function PlanEditor({ plan, onClose }: { plan: Plan | null; onClo
             )
           })}
         </div>
+        {recorded > 0 && recorded !== roundMoney(Number(monthly) || 0) && (
+          <p className="small muted" style={{ margin: '8px 0 0' }}>
+            Your recurring investments put {fmtMoney(recorded, 0)} a month into the accounts ticked here.{' '}
+            <button type="button" className="linkbtn" onClick={() => setMonthly(String(recorded))}>
+              Use it as the monthly saving
+            </button>
+          </p>
+        )}
       </div>
 
       <FundPicker funds={funds} onChange={setFunds} />
 
       <div className="field">
-        <label>Notes</label>
-        <textarea className="control" style={{ minHeight: 60 }} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Anything worth remembering about this goal" />
+        <label htmlFor="plan-notes">Notes</label>
+        <textarea id="plan-notes" className="control" style={{ minHeight: 60 }} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Anything worth remembering about this goal" />
       </div>
 
       <div className="row" style={{ marginTop: 16 }}>
@@ -174,27 +188,15 @@ export default function PlanEditor({ plan, onClose }: { plan: Plan | null; onClo
 /** Search AMFI and attach funds (with what has been invested) to the goal. */
 function FundPicker({ funds, onChange }: { funds: PlanFund[]; onChange: (f: PlanFund[]) => void }) {
   const [q, setQ] = useState('')
-  const dq = useDebounced(q, 400)
-  const [results, setResults] = useState<MfSearchResult[]>([])
-  const [busy, setBusy] = useState(false)
-
-  useEffect(() => {
-    if (dq.trim().length < 3) { setResults([]); return }
-    let alive = true
-    setBusy(true)
-    searchSchemes(dq.trim())
-      .then((r) => alive && setResults(r.slice(0, 12)))
-      .catch(() => alive && setResults([]))
-      .finally(() => alive && setBusy(false))
-    return () => { alive = false }
-  }, [dq])
+  const search = useAsyncSearch(q, searchFunds)
+  const results = search.results.slice(0, 12)
+  const busy = search.busy
 
   const has = useMemo(() => new Set(funds.map((f) => f.code)), [funds])
 
   const add = (r: MfSearchResult) => {
     onChange([...funds, { code: r.schemeCode, name: r.schemeName, invested: 0 }])
     setQ('')
-    setResults([])
   }
   const patch = (code: number, p: Partial<PlanFund>) => onChange(funds.map((f) => (f.code === code ? { ...f, ...p } : f)))
 
@@ -210,11 +212,11 @@ function FundPicker({ funds, onChange }: { funds: PlanFund[]; onChange: (f: Plan
           <span className="grow">
             <div className="small" style={{ fontWeight: 600 }}>{f.name ?? `Scheme #${f.code}`}</div>
             <div className="row" style={{ gap: 8, marginTop: 6 }}>
-              <input className="control" style={{ width: 120 }} type="number" inputMode="decimal" placeholder="Invested" value={f.invested || ''} onChange={(e) => patch(f.code, { invested: Number(e.target.value) || 0 })} />
-              <input className="control" style={{ width: 110 }} type="number" inputMode="decimal" placeholder="Units" value={f.units ?? ''} onChange={(e) => patch(f.code, { units: e.target.value ? Number(e.target.value) : undefined })} />
+              <input className="control" style={{ width: 120 }} type="number" inputMode="decimal" placeholder="Invested" aria-label={`Amount invested in ${f.name ?? `scheme ${f.code}`}`} value={f.invested || ''} onChange={(e) => patch(f.code, { invested: Number(e.target.value) || 0 })} />
+              <input className="control" style={{ width: 110 }} type="number" inputMode="decimal" placeholder="Units" aria-label={`Units held of ${f.name ?? `scheme ${f.code}`}`} value={f.units ?? ''} onChange={(e) => patch(f.code, { units: e.target.value ? Number(e.target.value) : undefined })} />
             </div>
           </span>
-          <button className="iconbtn" title="Remove fund" onClick={() => onChange(funds.filter((x) => x.code !== f.code))}>
+          <button className="iconbtn" title="Remove fund" aria-label={`Remove ${f.name ?? `fund ${f.code}`}`} onClick={() => onChange(funds.filter((x) => x.code !== f.code))}>
             <X size={15} />
           </button>
         </div>
@@ -222,9 +224,11 @@ function FundPicker({ funds, onChange }: { funds: PlanFund[]; onChange: (f: Plan
 
       <div className="search-wrap" style={{ marginTop: 8 }}>
         <Search />
-        <input className="control" placeholder="Search a fund to add…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className="control" placeholder="Search a fund to add…" aria-label="Search a fund to add" value={q} onChange={(e) => setQ(e.target.value)} />
         {busy && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
       </div>
+      {search.error && <div className="small red" style={{ marginTop: 6 }}>{search.error}</div>}
+      {search.done && !search.error && results.length === 0 && <div className="small muted" style={{ marginTop: 6 }}>No funds matched.</div>}
       {results.length > 0 && (
         <div className="search-results">
           {results.map((r) => (

@@ -28,19 +28,38 @@ export const PRESETS: { id: PresetId; label: string }[] = [
 
 const pad = (n: number) => String(n).padStart(2, '0')
 
+/**
+ * The LOCAL calendar date of an instant, as YYYY-MM-DD. `toISOString().slice(0, 10)`
+ * gives the UTC date instead, which is yesterday for the first hours of the day east
+ * of Greenwich and tomorrow in the evening west of it.
+ */
+export function localISODate(d: Date): string {
+  return `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
 export function todayISO(): string {
-  const d = new Date()
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  return localISODate(new Date())
 }
 
 export const monthKey = (dateISO: string) => dateISO.slice(0, 7)
+
+/** True for a real calendar date written YYYY-MM-DD with a four-digit year from 1900. */
+export function isValidISODate(s: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s)
+  if (!m) return false
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])]
+  if (y < 1900 || mo < 1 || mo > 12 || d < 1) return false
+  return d <= new Date(y, mo, 0).getDate()
+}
+
+export const isValidMonth = (s: string) => /^\d{4}-(0[1-9]|1[0-2])$/.test(s) && Number(s.slice(0, 4)) >= 1900
 
 export function addMonths(month: string, n: number): string {
   const [y, m] = month.split('-').map(Number)
   const total = y * 12 + (m - 1) + n
   const ny = Math.floor(total / 12)
-  const nm = (total % 12) + 1
-  return `${ny}-${pad(nm)}`
+  const nm = (((total % 12) + 12) % 12) + 1
+  return `${String(ny).padStart(4, '0')}-${pad(nm)}`
 }
 
 export function monthDiff(a: string, b: string): number {
@@ -71,14 +90,46 @@ export function rangeMonths(range: DateRange): string[] {
   return eachMonth(monthKey(range.start), monthKey(range.end))
 }
 
-/** Whole months fully contained in the range (for "average per month" math). */
-export function fullMonthsInRange(range: DateRange): number {
-  const months = rangeMonths(range)
-  let n = 0
-  for (const m of months) {
-    if (range.start <= monthStartISO(m) && monthEndISO(m) <= range.end) n++
-  }
-  return Math.max(1, n || 1)
+export interface DataWindow {
+  range: DateRange
+  /** Length of the window in months. */
+  months: number
+}
+
+/**
+ * The part of `range` made of whole months that have ended and are not before the
+ * first record (`dataStart`). "Average per month" and "per year" figures divide by
+ * this, so a month still in progress and months with no data at all cannot drag the
+ * figure down. Null when no whole month qualifies.
+ */
+export function completeMonths(range: DateRange, dataStart: string | undefined, today: string = todayISO()): DataWindow | null {
+  if (!dataStart) return null
+  const from = dataStart > range.start ? dataStart : range.start
+  const first = monthKey(from)
+  const lastEnded = addMonths(monthKey(today), -1)
+  // A range that stops part-way through its final month does not complete that month.
+  const rangeLast = range.end >= monthEndISO(monthKey(range.end)) ? monthKey(range.end) : addMonths(monthKey(range.end), -1)
+  const last = rangeLast < lastEnded ? rangeLast : lastEnded
+  if (first > last) return null
+  return { range: { start: monthStartISO(first), end: monthEndISO(last) }, months: monthDiff(first, last) + 1 }
+}
+
+/**
+ * The window an annual figure should be measured over: up to twelve whole months
+ * ending last month. With less than one whole month of data it falls back to the
+ * month in progress, weighted by the days elapsed, so a new user still gets an
+ * estimate rather than a figure twelve times too small.
+ */
+export function trailingYear(dataStart: string | undefined, today: string = todayISO()): DataWindow | null {
+  if (!dataStart) return null
+  const thisMonth = monthKey(today)
+  const year: DateRange = { start: monthStartISO(addMonths(thisMonth, -12)), end: monthEndISO(addMonths(thisMonth, -1)) }
+  const whole = completeMonths(year, dataStart, today)
+  if (whole) return whole
+  const start = dataStart > monthStartISO(thisMonth) ? dataStart : monthStartISO(thisMonth)
+  if (start > today) return null
+  const days = Number(today.slice(8, 10)) - Number(start.slice(8, 10)) + 1
+  return { range: { start, end: today }, months: days / Number(monthEndISO(thisMonth).slice(8, 10)) }
 }
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
@@ -118,7 +169,8 @@ export function presetRange(preset: PresetId, minDate?: string): DateRange {
     case 'last_12':
       return { start: monthStartISO(addMonths(thisMonth, -11)), end: monthEndISO(thisMonth) }
     case 'all':
-      return { start: minDate ?? '2000-01-01', end: monthEndISO(thisMonth) }
+      // With nothing recorded yet there is no history to show: start at this year.
+      return { start: minDate ?? `${thisMonth.slice(0, 4)}-01-01`, end: monthEndISO(thisMonth) }
     case 'custom':
       return { start: monthStartISO(addMonths(thisMonth, -11)), end: monthEndISO(thisMonth) }
   }
@@ -134,7 +186,19 @@ export function shiftRange(range: DateRange, dir: -1 | 1): DateRange {
   return { start: monthStartISO(na), end: monthEndISO(nb) }
 }
 
-export function clampRangeEndToToday(range: DateRange): DateRange {
-  const today = todayISO()
-  return range.end > monthEndISO(monthKey(today)) ? { ...range, end: monthEndISO(monthKey(today)) } : range
+/**
+ * Keep a range usable: it may not run past the current month, and it may not be
+ * inverted. Clamping only the end left "next period" on a current range with a start
+ * after its end, which every page then read as an empty period.
+ */
+export function normalizeRange(range: DateRange, today: string = todayISO()): DateRange {
+  const lastDay = monthEndISO(monthKey(today))
+  const end = range.end > lastDay ? lastDay : range.end
+  const start = range.start > end ? monthStartISO(monthKey(end)) : range.start
+  return start === range.start && end === range.end ? range : { start, end }
+}
+
+/** False when stepping forward would land entirely in the future. */
+export function canShiftForward(range: DateRange, today: string = todayISO()): boolean {
+  return shiftRange(range, 1).start <= monthEndISO(monthKey(today))
 }

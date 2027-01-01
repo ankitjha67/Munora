@@ -3,28 +3,43 @@
 // convert(a, from, to) = a / rates[from] * rates[to]
 
 import type { FxTable } from './types'
+import { fetchJson } from './net'
 
-export const FX_TTL_MS = 12 * 3600 * 1000 // refetch after 12h
+const FX_TTL_MS = 12 * 3600 * 1000 // refetch after 12h
 
 export function fxStale(fx?: FxTable): boolean {
   return !fx || Date.now() - fx.fetchedAt > FX_TTL_MS
 }
 
+/** Keep only positive, finite rates: one bad number would poison every conversion through it. */
+function cleanRates(rates: Record<string, unknown>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [code, rate] of Object.entries(rates)) if (typeof rate === 'number' && Number.isFinite(rate) && rate > 0) out[code] = rate
+  return out
+}
+
 /** open.er-api.com primary (160+ currencies), frankfurter.dev (ECB) fallback. */
 export async function fetchFxTable(): Promise<FxTable> {
   try {
-    const res = await fetch('https://open.er-api.com/v6/latest/USD')
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const json = (await res.json()) as { result?: string; rates?: Record<string, number>; time_last_update_unix?: number }
-    if (json.result !== 'success' || !json.rates?.USD) throw new Error('Unexpected FX response')
-    return { pivot: 'USD', rates: json.rates, fetchedAt: Date.now(), source: 'open.er-api.com' }
+    const json = await fetchJson<{ result?: string; rates?: Record<string, unknown> }>('https://open.er-api.com/v6/latest/USD')
+    if (json.result !== 'success' || !json.rates || json.rates.USD !== 1) throw new Error('Unexpected FX response')
+    return { pivot: 'USD', rates: cleanRates(json.rates), fetchedAt: Date.now(), source: 'open.er-api.com' }
   } catch {
-    const res = await fetch('https://api.frankfurter.dev/v1/latest?base=USD')
-    if (!res.ok) throw new Error(`FX fetch failed (HTTP ${res.status})`)
-    const json = (await res.json()) as { rates?: Record<string, number> }
+    const json = await fetchJson<{ rates?: Record<string, unknown> }>('https://api.frankfurter.dev/v1/latest?base=USD')
     if (!json.rates) throw new Error('Unexpected FX response')
-    return { pivot: 'USD', rates: { ...json.rates, USD: 1 }, fetchedAt: Date.now(), source: 'frankfurter.dev (ECB)' }
+    return { pivot: 'USD', rates: { ...cleanRates(json.rates), USD: 1 }, fetchedAt: Date.now(), source: 'frankfurter.dev (ECB)' }
   }
+}
+
+/**
+ * Fold a freshly fetched table into the one already held. The fallback source
+ * publishes about 30 currencies against the primary's 160, so replacing the table
+ * outright would drop the rate for, say, AED, and an account held in it would then be
+ * counted 1:1 as if it were dollars. A slightly old rate is far closer to the truth.
+ */
+export function mergeFxTables(prev: FxTable | undefined, next: FxTable): FxTable {
+  if (!prev) return next
+  return { ...next, rates: { ...prev.rates, ...next.rates } }
 }
 
 /** Convert between any two currencies via the USD pivot. Unknown currency → 1:1 (flagged by hasRate). */

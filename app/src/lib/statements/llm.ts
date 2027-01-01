@@ -7,8 +7,11 @@
 
 import type { LlmConfig, Store } from '../types'
 import type { CategorizedRow } from './types'
+import { buildCategorizePrompt, readAssignments, uncertainRows } from './categorize'
 import { resolveLlm } from '../llmProviders'
 import type { ResolvedLlm } from '../llmProviders'
+import { proxiedFetch, withTimeout as raceTimeout } from '../net'
+import type { ProxyResponse } from '../net'
 
 export function llmConfigured(cfg?: LlmConfig): boolean {
   const r = resolveLlm(cfg)
@@ -17,27 +20,14 @@ export function llmConfigured(cfg?: LlmConfig): boolean {
   return r.needsKey ? !!r.apiKey : true
 }
 
-async function send(method: string, url: string, headers: Record<string, string>, body?: string): Promise<{ ok: boolean; status: number; body: string }> {
-  // Transports, in order: Electron main-process proxy, Vite dev proxy (browser
-  // preview), then plain fetch. On mobile, CapacitorHttp patches fetch to go
-  // native, so plain fetch already bypasses CORS there.
-  const bridge = window.munora
-  if (bridge?.llmFetch) return bridge.llmFetch({ url, method, headers, body })
-  if (import.meta.env.DEV) {
-    const res = await fetch('/__llm/fetch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, method, headers, body }) })
-    return res.json()
-  }
-  const res = await fetch(url, { method, headers, body })
-  return { ok: res.ok, status: res.status, body: await res.text() }
+/** One HTTP call to the provider, over whichever transport this platform has (see lib/net). */
+function send(method: 'GET' | 'POST', url: string, headers: Record<string, string>, body?: string): Promise<ProxyResponse> {
+  return proxiedFetch({ url, method, headers, body })
 }
 
 /** Reject if `p` has not settled within `ms`, so a slow/hung provider never wedges the UI. */
 function withTimeout<T>(p: Promise<T>, ms: number, label = 'The AI request'): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>
-  const timeout = new Promise<never>((_, rej) => {
-    timer = setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s. The model may be slow or overloaded, try again or pick a faster model.`)), ms)
-  })
-  return Promise.race([p, timeout]).finally(() => clearTimeout(timer))
+  return raceTimeout(p, ms, () => new Error(`${label} timed out after ${Math.round(ms / 1000)}s. The model may be slow or overloaded, try again or pick a faster model.`))
 }
 
 /**
@@ -393,34 +383,49 @@ export async function testLlm(cfg: LlmConfig): Promise<string> {
     : `Connected. ${r.model} responded, but not as strict JSON, so the Assistant will work while statement categorization may fall back to the built-in engine.`
 }
 
-/** Fill in low-confidence rows using the configured model. Returns a new array. */
-export async function llmCategorize(rows: CategorizedRow[], store: Store): Promise<CategorizedRow[]> {
+/** Rows sent to the model in one request, so a long statement cannot outrun the reply budget. */
+const CATEGORIZE_BATCH = 60
+const CATEGORIZE_TIMEOUT_MS = 90_000
+
+export interface LlmCategorizeResult {
+  /** Row id to category id, for the rows the model answered. */
+  assignments: Map<string, string>
+  /** The rows that were sent, as they were at that moment. */
+  asked: CategorizedRow[]
+  /** Set when a later batch failed after earlier ones had answered. */
+  incomplete?: string
+}
+
+/**
+ * Ask the configured model about the rows nothing else was sure of. Nothing is applied
+ * here: the caller merges the answers into the rows as they are when the reply arrives
+ * (see applyAssignments), so edits made while the request was in flight are kept. Each
+ * batch has its own time limit, and an answer is only read for a row that was asked.
+ */
+export async function llmCategorize(rows: CategorizedRow[], store: Store, timeoutMs = CATEGORIZE_TIMEOUT_MS): Promise<LlmCategorizeResult> {
   const r = resolveLlm(store.settings.llm)
   if (!r) throw new Error('No AI model configured. Add one in Settings.')
 
-  const catNames = store.categories.map((c) => c.name)
-  const uncertain = rows.map((row, i) => ({ row, i })).filter(({ row }) => row.confidence === 'low' || !row.categoryId)
-  if (uncertain.length === 0) return rows
+  const assignments = new Map<string, string>()
+  const asked = uncertainRows(rows)
+  if (asked.length === 0 || store.categories.length === 0) return { assignments, asked }
+  const names = store.categories.map((c) => c.name)
 
-  const items = uncertain.map(({ row, i }) => `${i}: ${row.merchant} | ${row.description} | ${row.amount}`).join('\n')
-  const prompt = [
-    'You categorize bank transactions. Choose the single best category for each line from this exact list:',
-    catNames.join(', '),
-    '',
-    'Transactions (index: merchant | description | amount, negative = spent):',
-    items,
-    '',
-    'Reply with JSON only: {"assignments":[{"i":<index>,"category":"<one category from the list>"}]}. Use a category only from the list above.',
-  ].join('\n')
-
-  const content = await callModel(r, prompt, 4096)
-  const parsed = JSON.parse(extractJsonText(content)) as { assignments?: { i: number; category: string }[] }
-
-  const byName = new Map(store.categories.map((c) => [c.name.toLowerCase(), c.id]))
-  const next = rows.slice()
-  for (const a of parsed.assignments ?? []) {
-    const id = byName.get(String(a.category).toLowerCase())
-    if (id && next[a.i]) next[a.i] = { ...next[a.i], categoryId: id, confidence: 'high', source: 'llm' }
+  for (let i = 0; i < asked.length; i += CATEGORIZE_BATCH) {
+    const batch = asked.slice(i, i + CATEGORIZE_BATCH)
+    try {
+      const content = await withTimeout(callModel(r, buildCategorizePrompt(batch, names), 4096), timeoutMs)
+      let reply: unknown
+      try {
+        reply = JSON.parse(extractJsonText(content))
+      } catch {
+        throw new Error('The AI reply was not in the expected format. Try again, or pick another model in Settings.')
+      }
+      for (const [rowId, categoryId] of readAssignments(reply, batch, store)) assignments.set(rowId, categoryId)
+    } catch (e) {
+      if (assignments.size === 0) throw e
+      return { assignments, asked, incomplete: e instanceof Error ? e.message : 'The AI request failed.' }
+    }
   }
-  return next
+  return { assignments, asked }
 }

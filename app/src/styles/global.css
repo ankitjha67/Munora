@@ -310,6 +310,8 @@ textarea {
   cursor: pointer;
   box-shadow: var(--shadow);
   white-space: nowrap;
+  /* Some buttons are links; they should not pick up a link's underline. */
+  text-decoration: none;
 }
 
 .btn:hover {
@@ -867,6 +869,13 @@ input.control::placeholder {
   animation: slidein 0.16s ease;
 }
 
+/* The dialog box takes the focus when it opens so Tab starts inside it; it is not a
+   control, so it shows no ring of its own. */
+.drawer:focus,
+.modal:focus {
+  outline: none;
+}
+
 @keyframes slidein {
   from {
     transform: translateX(24px);
@@ -1252,10 +1261,89 @@ input.control::placeholder {
   margin: 0 0 22px;
 }
 
+.onboard-fields {
+  text-align: left;
+  margin: -8px 0 20px;
+}
+
 .onboard-choices {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* app-wide notices: save trouble, recovered data, a new version */
+.notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--accent-softer);
+  color: var(--ink);
+  font-size: 13px;
+  margin-bottom: 14px;
+}
+
+.notice > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.notice > svg {
+  flex-shrink: 0;
+}
+
+.notice.warn {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.notice.warn > svg {
+  color: var(--amber);
+}
+
+.notice.error {
+  border-color: var(--red);
+  background: color-mix(in srgb, var(--red) 9%, var(--card));
+}
+
+.notice.error > svg {
+  color: var(--red);
+}
+
+.range-stepper button:disabled,
+.range-stepper button:disabled:hover {
+  opacity: 0.35;
+  cursor: default;
+  background: none;
+  color: var(--ink-2);
+}
+
+/* shown instead of the app when stored data exists but cannot be read */
+.recovery-card {
+  width: 560px;
+  text-align: left;
+}
+
+.recovery-card h1 {
+  margin-top: 0;
+}
+
+.recovery-card .recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.recovery-card .recovery-detail {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--ink-3);
+  word-break: break-word;
+  margin-top: 12px;
 }
 
 /* recharts tweaks */
@@ -1326,6 +1414,16 @@ input.control::placeholder {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The same two lines inside a table, where the name may wrap. */
+.fund-table .f-name {
+  font-weight: 550;
+}
+
+.fund-table .f-sub {
+  font-size: 11px;
+  color: var(--ink-3);
 }
 
 .ret {
@@ -2024,3 +2122,275 @@ input.control, select.control { flex-shrink: 1; }
 /* ============ about ============ */
 .about-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px 18px; margin: 6px 0 4px; }
 .about-grid > div { display: flex; flex-direction: column; line-height: 1.35; }
+
+/* ============ investments: live markets strip ============ */
+.market-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  gap: 10px;
+}
+
+.market-tile {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  padding: 10px 12px;
+  min-width: 0;
+  text-align: left;
+  color: var(--ink);
+  font: inherit;
+}
+
+button.market-tile {
+  cursor: pointer;
+}
+
+button.market-tile:hover {
+  border-color: var(--accent);
+}
+
+.market-tile .m-name {
+  font-size: 12px;
+  color: var(--ink-3);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.market-tile .m-val {
+  font-size: 16px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.market-tile .m-chg {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  min-height: 16px;
+}
+
+/* a message that stays in view while the page scrolls (Settings) */
+.notice.flash {
+  position: sticky;
+  top: 8px;
+  z-index: 6;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.12);
+  background: var(--card);
+}
+
+.notice.flash.error {
+  background: color-mix(in srgb, var(--red) 9%, var(--card));
+}
+
+/* a boxed area inside a card for adding something */
+.subpanel {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--hover);
+}
+
+/* compact list of rows with actions (markets strip editor, saved keys) */
+.watch-list {
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+}
+
+.watch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.watch-row + .watch-row {
+  border-top: 1px solid var(--border-soft);
+}
+
+.watch-row .txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.iconbtn:disabled,
+.iconbtn:disabled:hover {
+  opacity: 0.35;
+  cursor: default;
+  background: none;
+}
+
+/* the name in a row that opens on a click, as a real button so the keyboard can open it too */
+.rowbtn {
+  display: block;
+  max-width: 100%;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.rowbtn:focus-visible,
+[role='button']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* a button that reads as a link inside a sentence */
+.linkbtn {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.linkbtn:hover {
+  filter: brightness(0.9);
+}
+
+/* ============ recurring investments ============ */
+/* The name keeps a readable width and each figure stays on one line. On a narrow screen
+   the table scrolls sideways instead of breaking a fund's name into five lines. */
+.plan-table td:first-child {
+  min-width: 190px;
+}
+
+.plan-table td.num {
+  white-space: nowrap;
+}
+
+/* ============ quick setup ============ */
+/* Small add forms: the fields wrap into as many columns as fit, the button stays on
+   the last row, and a problem takes a full row of its own. */
+.quick-add {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0 12px;
+  align-items: end;
+  margin-top: 4px;
+}
+
+.quick-add .field {
+  min-width: 0;
+}
+
+/* A select is drawn a little taller than an input. One height for all of them keeps
+   the labels of a row on one line. */
+.quick-add .control,
+.quick-add-go .btn {
+  height: 34px;
+}
+
+.quick-add-go .btn {
+  justify-content: center;
+  width: 100%;
+}
+
+.quick-add-problem {
+  grid-column: 1 / -1;
+  margin-top: 8px;
+}
+
+/* The title sits beside its icon; only the summary is pushed to the far side. */
+.setup-section .card-title {
+  justify-content: flex-start;
+}
+
+.setup-section .card-title > .grow {
+  flex: 1;
+}
+
+.setup-section .card-title .typechip {
+  margin-right: 2px;
+}
+
+.setup-summary {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.setup-rows {
+  margin: 4px 0 6px;
+  border-top: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.setup-rows .acctrow {
+  padding: 9px 2px;
+}
+
+.setup-rows .a-bal {
+  min-width: 96px;
+}
+
+.setup-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Icon buttons are grid boxes, so several in one table cell stack unless a row holds them. */
+.cell-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 2px;
+}
+
+.setup-entry {
+  margin-top: 14px;
+}
+
+.setup-entry .field {
+  min-width: 180px;
+}
+
+@media (max-width: 700px) {
+  .setup-entry .field {
+    flex: 1 1 100%;
+  }
+}
+
+/* On a phone a row takes two lines: the name with its edit button, then the actions
+   and the figure. Without this the edit button, first in the wrap order, sits alone
+   above the name. */
+@media (max-width: 560px) {
+  .setup-rows .acctrow {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .setup-rows .acctrow .grow {
+    flex: 1 1 calc(100% - 44px);
+    order: 0;
+  }
+
+  .setup-rows .acctrow .iconbtn {
+    order: 1;
+  }
+
+  .setup-rows .acctrow .setup-actions {
+    order: 2;
+  }
+
+  .setup-rows .acctrow .a-bal {
+    order: 3;
+    margin-left: auto;
+    min-width: 0;
+  }
+}

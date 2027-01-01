@@ -3,15 +3,14 @@ import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContaine
 import { useScopedStore } from '../lib/profiles'
 import { useRange } from '../lib/range'
 import type { BreakdownMode, RankRow } from '../lib/selectors'
-import { flowsInRange, groupOfCategory, monthlyCashflow, monthlySpendingByKey, spendingRows, totals } from '../lib/selectors'
-import { averagePerMonth } from '../lib/selectors'
+import { averageMonthlySpend, flowKind, flowsInRange, monthlyCashflow, monthlySpendingByKey, spendingRows, totals } from '../lib/selectors'
+import { monthSpending } from '../lib/drill'
 import { fmtCompact, fmtMoney, fmtPct } from '../lib/format'
 import { monthLabel, rangeMonths } from '../lib/dates'
 import { StatCard, Seg, BarList } from '../components/ui'
 import { Donut, chartTooltipStyle, tv } from '../components/charts'
 import type { TooltipName, TooltipValue } from '../components/charts'
 import { TxListModal } from '../components/TxListModal'
-import type { Transaction } from '../lib/types'
 
 export default function SpendingPage() {
   const store = useScopedStore()
@@ -28,13 +27,10 @@ export default function SpendingPage() {
 
   const expenseTxCount = useMemo(() => {
     const ids = new Set<string>()
-    for (const f of flowsInRange(store, range)) {
-      const g = groupOfCategory(store, f.categoryId)
-      const isExpense = g ? g.kind === 'expense' : f.amount < 0
-      if (isExpense) ids.add(f.tx.id)
-    }
+    for (const f of flowsInRange(store, range)) if (flowKind(store, f) === 'expense') ids.add(f.tx.id)
     return ids.size
   }, [store, range])
+  const avg = useMemo(() => averageMonthlySpend(store, range), [store, range])
 
   const months = rangeMonths(range)
   const selRows = rows.filter((r) => selectedKeys.has(r.key))
@@ -69,32 +65,27 @@ export default function SpendingPage() {
       return next
     })
 
-  const monthTxs: Transaction[] = useMemo(() => {
-    if (!monthModal) return []
-    const ids = new Map<string, Transaction>()
-    for (const f of flowsInRange(store, range)) {
-      if (!f.date.startsWith(monthModal)) continue
-      const g = groupOfCategory(store, f.categoryId)
-      const isExpense = g ? g.kind === 'expense' : f.amount < 0
-      if (!isExpense) continue
-      if (selectedKeys.size > 0) {
-        let key: string
-        if (mode === 'merchants') key = f.merchant
-        else if (mode === 'groups') key = g?.id ?? 'uncat'
-        else key = f.categoryId ?? 'uncat'
-        if (!selectedKeys.has(key)) continue
-      }
-      ids.set(f.tx.id, f.tx)
-    }
-    return [...ids.values()].sort((a, b) => (a.date < b.date ? 1 : -1))
-  }, [monthModal, store, range, selectedKeys, mode])
+  // The rows the chart is drawing. A choice can outlive its row when the period or the
+  // person in view changes; the month list then shows what the chart shows, everything.
+  const chartedKeys = useMemo(() => new Set(selRows.map((r) => r.key)), [selRows])
+  const monthSpend = useMemo(
+    () => (monthModal ? monthSpending(store, range, monthModal, mode, chartedKeys) : null),
+    [monthModal, store, range, mode, chartedKeys],
+  )
+  const openMonth = (e: { activeLabel?: string | number } | null | undefined) => {
+    if (e?.activeLabel !== undefined && e.activeLabel !== '') setMonthModal(String(e.activeLabel))
+  }
 
   return (
     <>
       <div className="stat-grid">
         <StatCard label="Total spending" dotColor="var(--red)" value={fmtMoney(t.expense)} />
-        <StatCard label="Average per month" value={fmtMoney(averagePerMonth(t.expense, range))} />
-        <StatCard label="Largest group" value={largest?.name ?? ', '} sub={largest ? `${fmtPct(largest.share)} of spending` : undefined} />
+        <StatCard
+          label="Average per month"
+          value={fmtMoney(avg.average)}
+          sub={avg.months >= 1 ? `over ${avg.months} full ${avg.months === 1 ? 'month' : 'months'}` : 'no full month yet, so this is the total so far'}
+        />
+        <StatCard label="Largest group" value={largest?.name ?? 'None yet'} sub={largest ? `${fmtPct(largest.share)} of spending` : undefined} />
         <StatCard label="Transactions" value={expenseTxCount} />
       </div>
 
@@ -149,7 +140,7 @@ export default function SpendingPage() {
           <ResponsiveContainer>
             {selRows.length === 0 ? (
               trend === 'monthly' ? (
-                <BarChart data={trendData} onClick={(e) => e?.activeLabel && setMonthModal(String(e.activeLabel))}>
+                <BarChart data={trendData} onClick={openMonth}>
                   <CartesianGrid vertical={false} stroke="var(--border-soft)" />
                   <XAxis dataKey="month" tickFormatter={(m) => monthLabel(m, false)} tickLine={false} axisLine={false} />
                   <YAxis tickFormatter={fmtCompact} tickLine={false} axisLine={false} width={54} />
@@ -157,7 +148,7 @@ export default function SpendingPage() {
                   <Bar dataKey="total" fill="#E8590C" radius={[5, 5, 0, 0]} cursor="pointer" />
                 </BarChart>
               ) : (
-                <LineChart data={trendData}>
+                <LineChart data={trendData} onClick={openMonth} style={{ cursor: 'pointer' }}>
                   <CartesianGrid vertical={false} stroke="var(--border-soft)" />
                   <XAxis dataKey="month" tickFormatter={(m) => monthLabel(m, false)} tickLine={false} axisLine={false} />
                   <YAxis tickFormatter={fmtCompact} tickLine={false} axisLine={false} width={54} />
@@ -166,7 +157,7 @@ export default function SpendingPage() {
                 </LineChart>
               )
             ) : (
-              <LineChart data={trendData} onClick={(e) => e?.activeLabel && setMonthModal(String(e.activeLabel))}>
+              <LineChart data={trendData} onClick={openMonth} style={{ cursor: 'pointer' }}>
                 <CartesianGrid vertical={false} stroke="var(--border-soft)" />
                 <XAxis dataKey="month" tickFormatter={(m) => monthLabel(m, false)} tickLine={false} axisLine={false} />
                 <YAxis tickFormatter={fmtCompact} tickLine={false} axisLine={false} width={54} />
@@ -180,7 +171,14 @@ export default function SpendingPage() {
         </div>
       </div>
 
-      {monthModal && <TxListModal title={`Spending, ${monthLabel(monthModal)}`} txs={monthTxs} onClose={() => setMonthModal(null)} />}
+      {monthModal && monthSpend && (
+        <TxListModal
+          title={`Spending, ${monthLabel(monthModal)}${selRows.length > 0 && selRows.length <= 3 ? `: ${selRows.map((r) => r.name).join(', ')}` : ''}`}
+          txs={monthSpend.txs}
+          total={monthSpend.total}
+          onClose={() => setMonthModal(null)}
+        />
+      )}
     </>
   )
 }

@@ -5,7 +5,8 @@ import { useStore } from '../lib/store'
 import { chatModel, llmConfigured } from '../lib/statements/llm'
 import type { ChatMsg } from '../lib/statements/llm'
 import { resolveLlm } from '../lib/llmProviders'
-import { ASSISTANT_SYSTEM, SUGGESTED_PROMPTS, buildFinanceContext, trailingYear } from '../lib/assistant'
+import { ASSISTANT_SYSTEM, SUGGESTED_PROMPTS, assistantWindow, buildFinanceContext, createChat } from '../lib/assistant'
+import type { ChatView } from '../lib/assistant'
 import { EmptyState } from '../components/ui'
 
 /** Minimal, safe rich text: **bold**, `code`, and line breaks. No HTML passthrough. */
@@ -31,40 +32,33 @@ export default function AssistantPage() {
   const configured = llmConfigured(store.settings.llm)
   const modelName = resolveLlm(store.settings.llm)?.model
 
-  const [msgs, setMsgs] = useState<ChatMsg[]>([])
   const [input, setInput] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [{ msgs, busy, error }, setView] = useState<ChatView>({ msgs: [], busy: false, error: null })
   const scrollRef = useRef<HTMLDivElement>(null)
 
   const systemPrompt = useMemo(
-    () => `${ASSISTANT_SYSTEM}\n\nHere is the user's current financial snapshot:\n\n${buildFinanceContext(store, trailingYear())}`,
+    () => `${ASSISTANT_SYSTEM}\n\nHere is the user's current financial snapshot:\n\n${buildFinanceContext(store, assistantWindow())}`,
     [store],
   )
+
+  // Each question goes out with the newest model settings and brief, and a change to
+  // either does not start a new conversation.
+  const send = (history: ChatMsg[]) => chatModel(store.settings.llm, [{ role: 'system', content: systemPrompt }, ...history], 1024)
+  const sendRef = useRef(send)
+  useEffect(() => {
+    sendRef.current = send
+  })
+  // The rules of the conversation (one question at a time, a reply that arrives after
+  // Clear is dropped) live in createChat, where they are tested.
+  const [chat] = useState(() => createChat((history) => sendRef.current(history), setView))
+  useEffect(() => () => chat.stop(), [chat])
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
   }, [msgs, busy])
 
-  const ask = async (q: string) => {
-    const text = q.trim()
-    if (!text || busy) return
-    setInput('')
-    setError(null)
-    const history = [...msgs, { role: 'user' as const, content: text }]
-    setMsgs(history)
-    setBusy(true)
-    try {
-      // Send the system brief + the last dozen turns to keep tokens bounded.
-      const sent: ChatMsg[] = [{ role: 'system', content: systemPrompt }, ...history.slice(-12)]
-      const reply = await chatModel(store.settings.llm, sent, 1024)
-      setMsgs([...history, { role: 'assistant', content: reply.trim() || '(no reply)' }])
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-      setMsgs(history) // keep the question; let them retry
-    } finally {
-      setBusy(false)
-    }
+  const ask = (q: string) => {
+    if (chat.ask(q)) setInput('')
   }
 
   if (!configured) {
@@ -121,7 +115,7 @@ export default function AssistantPage() {
             }}
           />
           {msgs.length > 0 && (
-            <button className="iconbtn" title="Clear conversation" onClick={() => { setMsgs([]); setError(null) }}><Eraser size={16} /></button>
+            <button className="iconbtn" title="Clear conversation" aria-label="Clear conversation" onClick={() => chat.clear()}><Eraser size={16} /></button>
           )}
           <button className="btn primary" disabled={busy || !input.trim()} onClick={() => ask(input)}>
             <Send size={15} /> Send

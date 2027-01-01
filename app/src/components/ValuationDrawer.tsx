@@ -1,8 +1,11 @@
 import { useMemo, useState } from 'react'
-import { Loader2, Sparkle, Calculator, ShieldCheck } from 'lucide-react'
+import { Loader2, Calculator, ShieldCheck } from 'lucide-react'
 import { useStore, useStoreCtx } from '../lib/store'
-import { fmtMoney } from '../lib/format'
-import { todayISO, monthKey } from '../lib/dates'
+import { fmtMoney, fmtMoneyIn } from '../lib/format'
+import { todayISO, monthKey, monthLabel, isValidISODate, isValidMonth } from '../lib/dates'
+import { fxRate } from '../lib/fx'
+import { roundMoney } from '../lib/money'
+import { upsertBalancePoint } from '../lib/balances'
 import { AREA_UNITS, areaUnitLabel, valueFromRate, valuationPrompt } from '../lib/property'
 import type { AiValuation, PropertyPerformance } from '../lib/property'
 import { llmConfigured, promptJson } from '../lib/statements/llm'
@@ -22,9 +25,17 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
   const { mutate } = useStoreCtx()
   const base = store.settings.currencyCode
 
+  const thisMonth = monthKey(todayISO())
   const [mode, setMode] = useState<Mode>('manual')
   const [value, setValue] = useState(perf.value ? String(Math.round(perf.value)) : '')
-  const [month, setMonth] = useState(monthKey(todayISO()))
+  const [month, setMonth] = useState(thisMonth)
+
+  // Figures are typed in the base currency, like every other planning amount. The
+  // valuation account may be held in another currency, so the value is converted on
+  // the way in instead of being written as if the two were the same.
+  const account = store.accounts.find((a) => a.id === property.valuationAccountId)
+  const accountCurrency = account?.currency || base
+  const toAccount = accountCurrency === base ? 1 : fxRate(base, accountCurrency, store.fx)
 
   // details that also feed the rate calculator and the AI prompt
   const [area, setArea] = useState(property.area ? String(property.area) : '')
@@ -58,9 +69,21 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
     }
   }
 
+  const monthOk = isValidMonth(month) && month <= thisMonth
+  const purchaseDateOk = purchaseDate === '' || (isValidISODate(purchaseDate) && purchaseDate <= todayISO())
+  const problem = !account
+    ? ''
+    : toAccount === undefined
+      ? `No exchange rate links ${base} and ${accountCurrency} yet. Refresh the rates in Settings while online, then save.`
+      : !monthOk
+        ? 'Choose the month the value is for. It cannot be in the future.'
+        : !purchaseDateOk
+          ? 'The purchase date cannot be in the future.'
+          : ''
+
   const save = () => {
     const v = mode === 'rate' ? rateValue : Number(value)
-    if (!(v > 0) || !property.valuationAccountId) return
+    if (!(v > 0) || !account || toAccount === undefined || !monthOk || !purchaseDateOk) return
     mutate((d) => {
       const prop = d.properties.find((p) => p.id === property.id)
       if (prop) {
@@ -73,12 +96,7 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
         if (mode === 'rate' && Number(rate) > 0) prop.lastRatePerArea = Number(rate)
       }
       const acc = d.accounts.find((a) => a.id === property.valuationAccountId)
-      if (!acc) return
-      const list = acc.balanceHistory ?? (acc.balanceHistory = [])
-      const existing = list.find((pt) => pt.month === month)
-      if (existing) existing.balance = v
-      else list.push({ month, balance: v })
-      list.sort((a, b) => (a.month < b.month ? -1 : 1))
+      if (acc) upsertBalancePoint(acc, month, roundMoney(v * toAccount))
     })
     onClose()
   }
@@ -89,10 +107,10 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
     <Drawer onClose={onClose}>
       <h3>Record a valuation</h3>
       <p className="small muted" style={{ marginTop: 4 }}>
-        {property.name}. This becomes the property's value for {month}, which net worth and the performance stats use.
+        {property.name}. This becomes the property's value for {isValidMonth(month) ? monthLabel(month) : 'the month you choose'}, which net worth and the performance stats use.
       </p>
 
-      {!property.valuationAccountId && (
+      {!account && (
         <div className="small red" style={{ marginTop: 8 }}>
           This property has no valuation account linked. Set one in Settings, Properties, first.
         </div>
@@ -111,12 +129,12 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
       {mode === 'manual' && (
         <div className="row wrap" style={{ gap: 12 }}>
           <div className="field" style={{ flex: '1 1 160px' }}>
-            <label>Value ({base})</label>
-            <input className="control" type="number" inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} autoFocus />
+            <label htmlFor="val-value">Value ({base})</label>
+            <input id="val-value" className="control" type="number" inputMode="decimal" value={value} onChange={(e) => setValue(e.target.value)} autoFocus />
           </div>
           <div className="field" style={{ flex: '1 1 130px' }}>
-            <label>As of</label>
-            <input className="control" type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+            <label htmlFor="val-as-of">As of</label>
+            <input id="val-as-of" className="control" type="month" value={month} max={thisMonth} onChange={(e) => setMonth(e.target.value)} />
           </div>
         </div>
       )}
@@ -128,24 +146,24 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
           </p>
           <div className="row wrap" style={{ gap: 12 }}>
             <div className="field" style={{ flex: '1 1 110px' }}>
-              <label>Area</label>
-              <input className="control" type="number" inputMode="decimal" value={area} onChange={(e) => setArea(e.target.value)} />
+              <label htmlFor="val-area">Area</label>
+              <input id="val-area" className="control" type="number" inputMode="decimal" value={area} onChange={(e) => setArea(e.target.value)} />
             </div>
             <div className="field" style={{ flex: '0 1 110px' }}>
-              <label>Unit</label>
-              <select className="control" value={areaUnit} onChange={(e) => setAreaUnit(e.target.value as AreaUnit)}>
+              <label htmlFor="val-unit">Unit</label>
+              <select id="val-unit" className="control" value={areaUnit} onChange={(e) => setAreaUnit(e.target.value as AreaUnit)}>
                 {AREA_UNITS.map((u) => (
                   <option key={u.key} value={u.key}>{u.label}</option>
                 ))}
               </select>
             </div>
             <div className="field" style={{ flex: '1 1 140px' }}>
-              <label>Rate per {areaUnitLabel(areaUnit)}</label>
-              <input className="control" type="number" inputMode="decimal" value={rate} onChange={(e) => setRate(e.target.value)} />
+              <label htmlFor="val-rate-per">Rate per {areaUnitLabel(areaUnit)}</label>
+              <input id="val-rate-per" className="control" type="number" inputMode="decimal" value={rate} onChange={(e) => setRate(e.target.value)} />
             </div>
             <div className="field" style={{ flex: '1 1 130px' }}>
-              <label>As of</label>
-              <input className="control" type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+              <label htmlFor="val-as-of-2">As of</label>
+              <input id="val-as-of-2" className="control" type="month" value={month} max={thisMonth} onChange={(e) => setMonth(e.target.value)} />
             </div>
           </div>
           {rateValue > 0 && <div className="val-calc"><Calculator size={15} /> {area} {areaUnitLabel(areaUnit)} x {fmtMoney(Number(rate), 0)} = <b>{fmtMoney(rateValue, 0)}</b></div>}
@@ -159,20 +177,20 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
           </p>
           <div className="row wrap" style={{ gap: 12 }}>
             <div className="field" style={{ flex: '1 1 150px' }}>
-              <label>Locality / area</label>
-              <input className="control" value={locality} onChange={(e) => setLocality(e.target.value)} placeholder="Indiranagar" />
+              <label htmlFor="val-locality-area">Locality / area</label>
+              <input id="val-locality-area" className="control" value={locality} onChange={(e) => setLocality(e.target.value)} placeholder="Indiranagar" />
             </div>
             <div className="field" style={{ flex: '1 1 130px' }}>
-              <label>City</label>
-              <input className="control" value={city} onChange={(e) => setCity(e.target.value)} placeholder="Bengaluru" />
+              <label htmlFor="val-city">City</label>
+              <input id="val-city" className="control" value={city} onChange={(e) => setCity(e.target.value)} placeholder="Bengaluru" />
             </div>
             <div className="field" style={{ flex: '1 1 110px' }}>
-              <label>Area</label>
-              <input className="control" type="number" inputMode="decimal" value={area} onChange={(e) => setArea(e.target.value)} />
+              <label htmlFor="val-area-2">Area</label>
+              <input id="val-area-2" className="control" type="number" inputMode="decimal" value={area} onChange={(e) => setArea(e.target.value)} />
             </div>
             <div className="field" style={{ flex: '0 1 110px' }}>
-              <label>Unit</label>
-              <select className="control" value={areaUnit} onChange={(e) => setAreaUnit(e.target.value as AreaUnit)}>
+              <label htmlFor="val-unit-2">Unit</label>
+              <select id="val-unit-2" className="control" value={areaUnit} onChange={(e) => setAreaUnit(e.target.value as AreaUnit)}>
                 {AREA_UNITS.map((u) => (
                   <option key={u.key} value={u.key}>{u.label}</option>
                 ))}
@@ -184,7 +202,7 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
             <p className="small muted">Add an AI model in Settings to use this.</p>
           ) : (
             <button className="btn" onClick={runAi} disabled={aiBusy}>
-              {aiBusy ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Estimating</> : <><Sparkle size={14} /> {ai ? 'Estimate again' : 'Get an estimate'}</>}
+              {aiBusy ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Estimating</> : ai ? 'Estimate again' : 'Get an estimate'}
             </button>
           )}
 
@@ -204,12 +222,12 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
               {ai.caveats && <p className="small muted">{ai.caveats}</p>}
               <div className="row" style={{ gap: 8, marginTop: 8 }}>
                 <div className="field mt0" style={{ flex: '1 1 140px' }}>
-                  <label>Value to record</label>
-                  <input className="control" type="number" value={value} onChange={(e) => setValue(e.target.value)} />
+                  <label htmlFor="val-value-to-record">Value to record</label>
+                  <input id="val-value-to-record" className="control" type="number" value={value} onChange={(e) => setValue(e.target.value)} />
                 </div>
                 <div className="field mt0" style={{ flex: '0 1 130px' }}>
-                  <label>As of</label>
-                  <input className="control" type="month" value={month} onChange={(e) => setMonth(e.target.value)} />
+                  <label htmlFor="val-as-of-3">As of</label>
+                  <input id="val-as-of-3" className="control" type="month" value={month} max={thisMonth} onChange={(e) => setMonth(e.target.value)} />
                 </div>
               </div>
               <div className="small muted" style={{ marginTop: 6 }}>
@@ -223,15 +241,22 @@ export default function ValuationDrawer({ property, perf, onClose }: { property:
       <div className="field">
         <label>Purchase details (for appreciation and annual growth)</label>
         <div className="row wrap" style={{ gap: 12 }}>
-          <input className="control" style={{ flex: '1 1 150px' }} type="number" inputMode="decimal" placeholder={`What it cost (${base})`} value={purchasePrice} onChange={(e) => setPurchasePrice(e.target.value)} />
-          <input className="control" style={{ flex: '1 1 140px' }} type="date" value={purchaseDate} onChange={(e) => setPurchaseDate(e.target.value)} />
+          <input className="control" style={{ flex: '1 1 150px' }} type="number" inputMode="decimal" placeholder={`What it cost (${base})`} aria-label={`What it cost (${base})`} value={purchasePrice} onChange={(e) => setPurchasePrice(e.target.value)} />
+          <input className="control" style={{ flex: '1 1 140px' }} type="date" aria-label="Date it was bought" max={todayISO()} value={purchaseDate} onChange={(e) => setPurchaseDate(e.target.value)} />
         </div>
       </div>
+
+      {account && accountCurrency !== base && toAccount !== undefined && finalValue > 0 && (
+        <p className="small muted" style={{ marginBottom: 0 }}>
+          {account.name} is held in {accountCurrency}, so this is saved as {fmtMoneyIn(accountCurrency, roundMoney(finalValue * toAccount), 0)} at today's rate.
+        </p>
+      )}
+      {problem && <div className="small red" style={{ marginTop: 10 }}>{problem}</div>}
 
       <div className="row" style={{ marginTop: 16 }}>
         <button className="btn" onClick={onClose}>Cancel</button>
         <div className="spacer" />
-        <button className="btn primary" disabled={!(finalValue > 0) || !property.valuationAccountId} onClick={save}>
+        <button className="btn primary" disabled={!(finalValue > 0) || !account || problem !== ''} onClick={save}>
           Save {finalValue > 0 ? fmtMoney(finalValue, 0) : 'valuation'}
         </button>
       </div>

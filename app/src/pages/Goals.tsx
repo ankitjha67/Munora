@@ -6,7 +6,7 @@ import { useStore } from '../lib/store'
 import { fmtCompact, fmtMoney, fmtPct } from '../lib/format'
 import { monthLabel } from '../lib/dates'
 import { getScheme } from '../lib/mf'
-import { planProgress, planSeries, planKindLabel } from '../lib/plans'
+import { planProgress, planSeries, planKindLabel, plansSaved } from '../lib/plans'
 import type { NavMap, PlanProgress } from '../lib/plans'
 import type { Plan } from '../lib/types'
 import { StatCard, EmptyState } from '../components/ui'
@@ -41,19 +41,19 @@ export default function GoalsPage() {
 
   const rows = useMemo(() => plans.map((p) => planProgress(store, p, navs)), [plans, store, navs])
 
-  const totals = useMemo(
-    () =>
-      rows.reduce(
-        (t, r) => ({
-          target: t.target + r.target,
-          current: t.current + r.current,
-          offTrack: t.offTrack + (r.onTrack === false ? 1 : 0),
-          dated: t.dated + (r.monthsLeft !== null ? 1 : 0),
-        }),
-        { target: 0, current: 0, offTrack: 0, dated: 0 },
-      ),
-    [rows],
-  )
+  const totals = useMemo(() => {
+    // An account that funds two goals is one pot of money: count it once here.
+    const { saved, sharedAccounts } = plansSaved(store, rows)
+    return rows.reduce(
+      (t, r) => ({
+        ...t,
+        target: t.target + r.target,
+        offTrack: t.offTrack + (r.onTrack === false ? 1 : 0),
+        dated: t.dated + (r.monthsLeft !== null ? 1 : 0),
+      }),
+      { target: 0, current: saved, sharedAccounts, offTrack: 0, dated: 0 },
+    )
+  }, [rows, store])
 
   return (
     <>
@@ -78,7 +78,12 @@ export default function GoalsPage() {
         <>
           <div className="stat-grid">
             <StatCard label="Goals" value={String(plans.length)} sub={totals.dated > 0 ? `${totals.dated} with a deadline` : 'No deadlines set'} />
-            <StatCard label="Saved towards goals" value={fmtMoney(totals.current, 0)} valueClass="green" />
+            <StatCard
+              label="Saved towards goals"
+              value={fmtMoney(totals.current, 0)}
+              valueClass={totals.current >= 0 ? 'green' : 'red'}
+              sub={totals.sharedAccounts > 0 ? `${totals.sharedAccounts} account${totals.sharedAccounts === 1 ? ' funds' : 's fund'} more than one goal, counted once` : undefined}
+            />
             <StatCard label="Combined target" value={fmtMoney(totals.target, 0)} sub={totals.target > 0 ? `${fmtPct(totals.current / totals.target)} funded` : undefined} />
             <StatCard
               label="Off pace"
@@ -101,8 +106,7 @@ export default function GoalsPage() {
 
 function PlanCard({ r, onEdit }: { r: PlanProgress; onEdit: () => void }) {
   const store = useStore()
-  const rate = r.plan.expectedReturn ?? store.settings.expectedReturn ?? 0.07
-  const series = useMemo(() => (r.monthsLeft !== null ? planSeries(r, rate) : []), [r, rate])
+  const series = useMemo(() => (r.monthsLeft !== null ? planSeries(r) : []), [r])
   const owner = r.plan.profileId ? store.profiles.find((p) => p.id === r.plan.profileId) : undefined
   const accounts = r.plan.accountIds.map((id) => store.accounts.find((a) => a.id === id)).filter(Boolean)
 
@@ -205,7 +209,7 @@ function PlanCard({ r, onEdit }: { r: PlanProgress; onEdit: () => void }) {
               <span className="grow">
                 <div>{f.name}</div>
                 <div className="small muted">
-                  {f.marked ? 'Marked to live NAV' : 'Invested amount'}
+                  {f.marked ? 'Marked to live NAV' : f.noRate ? 'Invested amount (no rupee exchange rate yet)' : 'Invested amount'}
                   {f.gain !== undefined && <span className={f.gain >= 0 ? 'green' : 'red'}> · {f.gain >= 0 ? '+' : ''}{(f.gain * 100).toFixed(1)}%</span>}
                 </div>
               </span>
@@ -215,6 +219,16 @@ function PlanCard({ r, onEdit }: { r: PlanProgress; onEdit: () => void }) {
         </div>
       )}
 
+      {r.monthsLeft !== null && (
+        <p className="small muted" style={{ marginTop: 10, marginBottom: 0 }}>
+          Projected at {(r.rate * 100).toFixed(1)}% a year
+          {r.plan.expectedReturn !== undefined
+            ? ', the return set on this goal.'
+            : store.settings.inflationRate !== undefined
+              ? `, your planning return with ${(store.settings.inflationRate * 100).toFixed(1)}% inflation added back.`
+              : ', your planning return. Set an inflation rate above to plan in future money.'}
+        </p>
+      )}
       {r.plan.notes && <p className="small muted" style={{ marginTop: 10 }}>{r.plan.notes}</p>}
       {r.plan.profileId === undefined && r.plan.accountIds.length === 0 && r.fundValues.length === 0 && (
         <p className="small muted" style={{ marginTop: 10 }}>

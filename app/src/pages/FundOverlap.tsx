@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Search, Loader2, Plus, X, Sparkle, Star, RefreshCw, ShieldCheck } from 'lucide-react'
+import { Search, Loader2, Plus, X, Layers, Star, RefreshCw, ShieldCheck } from 'lucide-react'
 import { useStore, useStoreCtx } from '../lib/store'
-import { useDebounced } from '../lib/hooks'
-import { getScheme, searchSchemes, fmtInr, fmtRet } from '../lib/mf'
-import type { MfSearchResult } from '../lib/mf'
+import { useAsyncSearch } from '../lib/hooks'
+import { getScheme, searchFunds, fmtInr, fmtRet } from '../lib/mf'
 import { llmConfigured, promptJson } from '../lib/statements/llm'
 import {
+  AI_UNREADABLE,
   toOverlapFund,
   overlapPairs,
   overlapInsights,
   overlapLabel,
   overlapAiPrompt,
   enrichAlternatives,
+  normalizeAiOverlap,
+  redundancyNote,
   shortName,
   estimateOverlap as estimate,
 } from '../lib/mfOverlap'
@@ -36,7 +38,16 @@ function overlapBg(s: number): string {
  * funds page embeds this as a tab and shares its "compare" selection), or managed
  * internally when used stand-alone.
  */
-export default function FundOverlapPage({ codes: extCodes, onCodes }: { codes?: number[]; onCodes?: (c: number[]) => void } = {}) {
+export default function FundOverlapPage({
+  codes: extCodes,
+  onCodes,
+  onBrowse,
+}: {
+  codes?: number[]
+  onCodes?: (c: number[]) => void
+  /** Takes the reader to where funds are found, when this is one tab of a larger page. */
+  onBrowse?: () => void
+} = {}) {
   const store = useStore()
   const { mutate } = useStoreCtx()
   const watch = useMemo(() => store.investing?.mfWatchlist ?? [], [store.investing?.mfWatchlist])
@@ -57,17 +68,22 @@ export default function FundOverlapPage({ codes: extCodes, onCodes }: { codes?: 
 
   // load selected schemes → OverlapFund[]
   useEffect(() => {
-    if (codes.length === 0) { setFunds([]); return }
+    setLoadErr(null)
+    if (codes.length === 0) {
+      setFunds([])
+      setLoading(false)
+      return
+    }
     let alive = true
     setLoading(true)
-    setLoadErr(null)
     Promise.allSettled(codes.map((c) => getScheme(c)))
       .then((settled) => {
         if (!alive) return
         const ok: OverlapFund[] = []
         for (const s of settled) if (s.status === 'fulfilled') ok.push(toOverlapFund(s.value))
         setFunds(ok)
-        if (ok.length < codes.length) setLoadErr(`${codes.length - ok.length} fund(s) could not be loaded and were skipped.`)
+        const missed = codes.length - ok.length
+        if (missed > 0) setLoadErr(`${missed} ${missed === 1 ? 'fund' : 'funds'} could not be loaded and ${missed === 1 ? 'is' : 'are'} left out of the comparison.`)
       })
       .finally(() => alive && setLoading(false))
     return () => { alive = false }
@@ -87,7 +103,7 @@ export default function FundOverlapPage({ codes: extCodes, onCodes }: { codes?: 
 
   return (
     <>
-      <p className="page-sub muted">Check whether the funds your family holds overlap with each other, then see specific alternatives that actually diversify. Pick the funds to compare (your watchlist is loaded by default).</p>
+      <p className="page-sub muted">Check whether the funds your household holds overlap with each other, then see alternatives that would diversify. The funds on your watchlist are picked when this page opens; add or remove any below.</p>
 
       <FundPicker selected={codes} onAdd={add} />
 
@@ -99,7 +115,7 @@ export default function FundOverlapPage({ codes: extCodes, onCodes }: { codes?: 
               <span key={f.code} className="fund-chip" title={f.name}>
                 <span className="fund-chip-name">{shortName(f.name)}</span>
                 <span className="fund-chip-cat">{f.bucketLabel}</span>
-                <button aria-label="Remove" onClick={() => remove(f.code)}><X size={13} /></button>
+                <button aria-label={`Remove ${f.name} from the comparison`} onClick={() => remove(f.code)}><X size={13} /></button>
               </span>
             ))}
           </div>
@@ -111,7 +127,19 @@ export default function FundOverlapPage({ codes: extCodes, onCodes }: { codes?: 
       )}
 
       {codes.length === 0 && (
-        <EmptyState title="Pick funds to compare" sub="Add funds above, or star funds on the Mutual funds page to build a watchlist that loads here automatically." action={<Link className="btn" to="/funds">Go to Mutual funds</Link>} />
+        watch.length > 0 ? (
+          <EmptyState
+            title="Pick funds to compare"
+            sub={`Add funds above, tick Compare on any fund while browsing, or start from the ${watch.length === 1 ? 'fund' : `${watch.length} funds`} on your watchlist.`}
+            action={<button className="btn primary" onClick={() => setCodes(watch)}><Star size={14} /> Compare my watchlist</button>}
+          />
+        ) : (
+          <EmptyState
+            title="Pick funds to compare"
+            sub="Add funds above, or tick Compare on any fund while browsing. Two or more are needed to check overlap."
+            action={onBrowse ? <button className="btn" onClick={onBrowse}><Search size={14} /> Search all funds</button> : undefined}
+          />
+        )
       )}
 
       {funds.length >= 2 && (
@@ -153,28 +181,18 @@ export default function FundOverlapPage({ codes: extCodes, onCodes }: { codes?: 
 // ---------------- fund picker ----------------
 function FundPicker({ selected, onAdd }: { selected: number[]; onAdd: (code: number) => void }) {
   const [q, setQ] = useState('')
-  const dq = useDebounced(q, 400)
-  const [results, setResults] = useState<MfSearchResult[]>([])
-  const [busy, setBusy] = useState(false)
-
-  useEffect(() => {
-    if (dq.trim().length < 3) { setResults([]); return }
-    let alive = true
-    setBusy(true)
-    searchSchemes(dq.trim())
-      .then((r) => alive && setResults(r.slice(0, 20)))
-      .catch(() => alive && setResults([]))
-      .finally(() => alive && setBusy(false))
-    return () => { alive = false }
-  }, [dq])
+  const search = useAsyncSearch(q, searchFunds)
+  const results = search.results.slice(0, 20)
 
   return (
     <div className="card">
       <div className="search-wrap">
         <Search />
         <input className="control" placeholder="Add a fund by name, e.g. 'parag parikh flexi', 'nifty index'…" value={q} onChange={(e) => setQ(e.target.value)} />
-        {busy && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
+        {search.busy && <Loader2 size={15} style={{ animation: 'spin 1s linear infinite' }} />}
       </div>
+      {search.error && <div className="small red" style={{ marginTop: 8 }}>{search.error}</div>}
+      {search.done && !search.error && results.length === 0 && <div className="small muted" style={{ marginTop: 8 }}>No funds matched. Try fewer words.</div>}
       {results.length > 0 && (
         <div className="search-results">
           {results.map((r) => (
@@ -215,7 +233,7 @@ function OverlapMatrix({ funds }: { funds: OverlapFund[] }) {
             <tr key={a.code}>
               <th title={a.name}><span className="mx-idx">{i + 1}</span> {shortName(a.name)}</th>
               {funds.map((b) => {
-                if (a.code === b.code) return <td key={b.code} className="mx-self">—</td>
+                if (a.code === b.code) return <td key={b.code} className="mx-self" />
                 const v = val(a, b)
                 return <td key={b.code} style={{ background: overlapBg(v / 100), color: overlapColor(v / 100), fontWeight: 600 }}>{v}</td>
               })}
@@ -233,21 +251,48 @@ function AiSection({ funds, onAdd, inWatch, toggleWatch }: { funds: OverlapFund[
   const configured = llmConfigured(store.settings.llm)
   const [busy, setBusy] = useState(false)
   const [ai, setAi] = useState<AiOverlap | null>(null)
+  // null while the suggested funds are being looked up; a list, possibly empty, once done.
   const [alts, setAlts] = useState<AltDetail[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // Counts analyses. A reply for an earlier one, or for another set of funds, is dropped.
+  const turn = useRef(0)
+
+  // An analysis describes the funds it was run on, so it goes when that set changes.
+  const fundKey = funds.map((f) => f.code).join(',')
+  useEffect(() => {
+    turn.current++
+    setAi(null)
+    setAlts(null)
+    setError(null)
+    setBusy(false)
+    return () => {
+      turn.current++
+    }
+  }, [fundKey])
 
   const run = useCallback(async () => {
+    const mine = ++turn.current
     setBusy(true)
     setError(null)
     setAlts(null)
     try {
-      const res = await promptJson<AiOverlap>(store.settings.llm, overlapAiPrompt(funds), 2048)
+      // The model's reply is checked before anything is drawn from it.
+      const raw = await promptJson<unknown>(store.settings.llm, overlapAiPrompt(funds), 2048).catch((e: unknown) => {
+        throw e instanceof SyntaxError ? new Error(AI_UNREADABLE) : e
+      })
+      const res = normalizeAiOverlap(raw)
+      if (mine !== turn.current) return
       setAi(res)
-      if (res.alternatives?.length) enrichAlternatives(res.alternatives).then(setAlts).catch(() => setAlts(res.alternatives))
+      if (res.alternatives.length === 0) setAlts([])
+      else {
+        // Without live data the suggestions are still worth showing as the model wrote them.
+        const found = await enrichAlternatives(res.alternatives).catch((): AltDetail[] => res.alternatives)
+        if (mine === turn.current) setAlts(found)
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (mine === turn.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setBusy(false)
+      if (mine === turn.current) setBusy(false)
     }
   }, [funds, store.settings.llm])
 
@@ -266,7 +311,7 @@ function AiSection({ funds, onAdd, inWatch, toggleWatch }: { funds: OverlapFund[
       <div className="row between wrap">
         <div className="card-title">AI analysis &amp; alternatives</div>
         <button className="btn primary" onClick={run} disabled={busy}>
-          {busy ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Analyzing</> : <><Sparkle size={14} /> {ai ? 'Re-run' : 'Analyze overlap'}</>}
+          {busy ? <><Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} /> Analyzing</> : ai ? <><RefreshCw size={14} /> Re-run</> : <><Layers size={14} /> Analyze overlap</>}
         </button>
       </div>
 
@@ -274,14 +319,17 @@ function AiSection({ funds, onAdd, inWatch, toggleWatch }: { funds: OverlapFund[
 
       {ai && (
         <div style={{ marginTop: 12 }}>
-          <p>{ai.assessment}</p>
+          {ai.assessment && <p>{ai.assessment}</p>}
 
-          {ai.redundancies?.length > 0 && (
+          {ai.redundancies.length > 0 && (
             <>
               <div className="sub-title">Redundant holdings</div>
               <ul className="insight-list">
                 {ai.redundancies.map((r, i) => (
-                  <li key={i}><b>{r.funds.join(' & ')}</b> — {r.overlap} overlap. {r.why}</li>
+                  <li key={i}>
+                    {r.funds.length > 0 && <b>{r.funds.join(' & ')}</b>}
+                    {redundancyNote(r)}
+                  </li>
                 ))}
               </ul>
             </>
@@ -290,9 +338,10 @@ function AiSection({ funds, onAdd, inWatch, toggleWatch }: { funds: OverlapFund[
           {ai.concentration && (<><div className="sub-title">Concentration risk</div><p className="small">{ai.concentration}</p></>)}
 
           <div className="sub-title">Alternatives to diversify</div>
-          {!alts && <div className="small muted row" style={{ gap: 6 }}><Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> Looking up live data…</div>}
+          {ai.alternatives.length === 0 && <div className="small muted">The model did not suggest any alternatives. Run it again to ask once more.</div>}
+          {ai.alternatives.length > 0 && !alts && <div className="small muted row" style={{ gap: 6 }}><Loader2 size={13} style={{ animation: 'spin 1s linear infinite' }} /> Looking up live data…</div>}
           <div className="alt-grid">
-            {(alts ?? ai.alternatives ?? []).map((a, i) => {
+            {(alts ?? ai.alternatives).map((a, i) => {
               const det = a as AltDetail
               return (
                 <div key={i} className="alt-card">

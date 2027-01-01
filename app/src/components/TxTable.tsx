@@ -51,15 +51,17 @@ export function TxTable({
           <span style={{ textAlign: 'right' }}>Amount</span>
         </div>
       )}
-      {byDay.map(({ day, rows }) => {
+      {byDay.map(({ day, rows }, block) => {
         const dayTotal = rows.reduce((a, t) => a + toBase(store, t.accountId, t.amount), 0)
         const ids = rows.map((t) => t.id)
         const allOn = selectable && selected ? ids.every((id) => selected.has(id)) : false
         return (
-          <Fragment key={day}>
+          // Sorted by amount, one day can come up in several separate blocks, so the
+          // day alone is not a unique key.
+          <Fragment key={`${day}_${block}`}>
             <div className="tx-day">
               <span className="row" style={{ gap: 8 }}>
-                {selectable && <input type="checkbox" className="cb" checked={allOn} onChange={(e) => onToggleDay?.(ids, e.target.checked)} />}
+                {selectable && <input type="checkbox" className="cb" aria-label={`Select every transaction on ${fmtDay(day)}`} checked={allOn} onChange={(e) => onToggleDay?.(ids, e.target.checked)} />}
                 {fmtDay(day)}
               </span>
               <span className="day-total">{fmtMoney(dayTotal)}</span>
@@ -72,11 +74,12 @@ export function TxTable({
                 : ''
               const uncat = !cat && !hasSplits && !t.transfer
               return (
-                <div key={t.id} className={`${colsClass} txrow`} onClick={() => onRowClick?.(t)}>
+                <div key={t.id} className={`${colsClass} txrow`} onClick={() => onRowClick?.(t)} style={onRowClick ? undefined : { cursor: 'default' }}>
                   {selectable && (
                     <input
                       type="checkbox"
                       className="cb"
+                      aria-label={`Select ${t.merchant}`}
                       checked={selected?.has(t.id) ?? false}
                       onClick={(e) => e.stopPropagation()}
                       onChange={() => onToggle?.(t.id)}
@@ -86,7 +89,21 @@ export function TxTable({
                     {t.needsReview && <span className="dot" style={{ background: 'var(--accent)', width: 6, height: 6 }} />}
                     <MerchantChip name={t.merchant} />
                     <span style={{ minWidth: 0 }}>
-                      <span className="m-name">{t.merchant}</span>
+                      {onRowClick ? (
+                        // A real button, so the row can be opened from the keyboard as well as by a click.
+                        <button
+                          type="button"
+                          className="m-name rowbtn"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onRowClick(t)
+                          }}
+                        >
+                          {t.merchant}
+                        </button>
+                      ) : (
+                        <span className="m-name">{t.merchant}</span>
+                      )}
                       {(t.notes || t.hidden) && (
                         <div className="m-sub">
                           {t.hidden ? 'Hidden · ' : ''}
@@ -114,7 +131,7 @@ export function TxTable({
                       </>
                     )}
                   </span>
-                  <span className="acct-cell">{accs.get(t.accountId)?.name ?? ', '}</span>
+                  <span className="acct-cell">{accs.get(t.accountId)?.name ?? 'Unknown account'}</span>
                   <span className={`amt-cell${t.amount > 0 ? ' pos' : ''}`}>{fmtMoneyIn(accs.get(t.accountId)?.currency, t.amount)}</span>
                 </div>
               )

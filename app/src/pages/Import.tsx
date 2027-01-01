@@ -1,20 +1,19 @@
 import { useMemo, useRef, useState } from 'react'
 import { FileUp, Loader2, Check, Mail, Lock, RefreshCw, AlertTriangle } from 'lucide-react'
 import { useStore, useStoreCtx } from '../lib/store'
-import { fmtMoneyIn } from '../lib/format'
-import { runPipeline, buildTransactions, categorizeAndDedupe, dropExistingDuplicates } from '../lib/statements/parse'
+import { fmtDay, fmtMoneyIn } from '../lib/format'
+import { runPipeline, buildTransactions, categorizeAndDedupe, recheckDuplicates, swapDayMonth } from '../lib/statements/parse'
+import { applyAssignments, learnRules } from '../lib/statements/categorize'
 import { PdfPasswordError } from '../lib/statements/pdf'
 import { llmCategorize, llmConfigured } from '../lib/statements/llm'
-import { normalizeDesc } from '../lib/statements/merchantKB'
 import type { CategorizedRow, PipelineState, StageResult } from '../lib/statements/types'
 import { parseEml, base64ToArrayBuffer } from '../lib/email/eml'
-import { importEmails } from '../lib/email/importEmail'
+import { attachmentNotes, importEmails } from '../lib/email/importEmail'
 import type { EmailInput } from '../lib/email/importEmail'
 import type { StatementSummary } from '../lib/email/parseEmail'
 import { senderSearchDomains } from '../lib/email/senders'
 import { Seg, EmptyState } from '../components/ui'
-import { CategorySelect, newId } from '../components/TxDrawer'
-import type { ImportRule } from '../lib/types'
+import { CategorySelect } from '../components/TxDrawer'
 
 const ALL_STAGES = ['ingest', 'detect', 'extract', 'normalize', 'dedupe', 'categorize', 'review', 'commit'] as const
 const STAGE_LABEL: Record<string, string> = {
@@ -28,11 +27,28 @@ const STAGE_LABEL: Record<string, string> = {
   commit: 'Commit',
 }
 
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
+
+interface Imported {
+  count: number
+  account: string
+  /** Rows flagged as duplicates and left unticked. */
+  left: number
+  /** Imported without a category, so flagged for review. */
+  review: number
+  /** Rules saved from what was edited in review. */
+  learned: number
+}
+
 export default function ImportPage() {
   const store = useStore()
   const { mutate } = useStoreCtx()
   const fileRef = useRef<HTMLInputElement>(null)
   const emlRef = useRef<HTMLInputElement>(null)
+  // Bumped whenever the rows on screen are replaced or cleared, so a model reply that
+  // arrives late knows it belongs to an import that is gone.
+  const llmRun = useRef(0)
 
   const [source, setSource] = useState<'file' | 'email'>('file')
   const [pasted, setPasted] = useState('')
@@ -40,13 +56,12 @@ export default function ImportPage() {
   const [running, setRunning] = useState(false)
   const [progress, setProgress] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const [warnings, setWarnings] = useState<string[]>([])
   const [state, setState] = useState<PipelineState | null>(null)
   const [rows, setRows] = useState<CategorizedRow[]>([])
   const [summaries, setSummaries] = useState<StatementSummary[]>([])
-  const [accountId, setAccountId] = useState(store.accounts.find((a) => !a.hidden && !a.balanceHistory)?.id ?? store.accounts[0]?.id ?? '')
   const [llmBusy, setLlmBusy] = useState(false)
-  const [committed, setCommitted] = useState<number | null>(null)
-  const [skipped, setSkipped] = useState(0)
+  const [imported, setImported] = useState<Imported | null>(null)
   const [drag, setDrag] = useState(false)
   const [detectedCurrency, setDetectedCurrency] = useState<string | undefined>(undefined)
 
@@ -58,7 +73,11 @@ export default function ImportPage() {
   // IMAP inbox config
   const [showInbox, setShowInbox] = useState(false)
 
-  const account = store.accounts.find((a) => a.id === accountId)
+  // Only accounts that are shown elsewhere can be imported into, and one is always selected.
+  const accounts = store.accounts.filter((a) => !a.hidden)
+  const [pickedAccountId, setPickedAccountId] = useState(accounts.find((a) => !a.balanceHistory)?.id ?? accounts[0]?.id ?? '')
+  const accountId = accounts.some((a) => a.id === pickedAccountId) ? pickedAccountId : (accounts[0]?.id ?? '')
+  const account = accounts.find((a) => a.id === accountId)
   const currency = account?.currency
   const savedPasswords = store.settings.statementPasswords ?? []
 
@@ -68,58 +87,51 @@ export default function ImportPage() {
   const baseCurrency = store.settings.currencyCode
   const targetCurrency = account?.currency ?? baseCurrency
   const currencyMismatch = !!detectedCurrency && !!account && detectedCurrency !== targetCurrency
-  const matchAccount = currencyMismatch
-    ? store.accounts.find((a) => !a.hidden && (a.currency ?? baseCurrency) === detectedCurrency)
-    : undefined
+  const matchAccount = currencyMismatch ? accounts.find((a) => (a.currency ?? baseCurrency) === detectedCurrency) : undefined
 
   const reset = () => {
+    llmRun.current++
+    setLlmBusy(false)
     setState(null)
     setRows([])
     setSummaries([])
-    setCommitted(null)
+    setImported(null)
     setError(null)
+    setWarnings([])
     setPwFile(null)
     setPwValue('')
     setDetectedCurrency(undefined)
   }
 
-  const applyResult = (cat: CategorizedRow[], stages: StageResult[], sums: StatementSummary[]) => {
-    setRows(cat)
-    setSummaries(sums)
-    setState({ input: { fileName: '', kind: 'text', text: '' }, rows: cat, stages })
+  const showPipeline = (result: PipelineState) => {
+    setState(result)
+    setRows(result.rows)
+    setDetectedCurrency(result.format?.currency)
+    if (result.rows.length === 0) setError(`No transactions were found in ${result.input.fileName}. A row is read when it starts with a date and carries an amount.`)
   }
 
   // ---- statement file / text ----
   const runFile = async (file: File | null, text: string) => {
-    setRunning(true)
-    setError(null)
     reset()
+    setRunning(true)
     setProgress('Reading')
     try {
       // Try with no password, then any saved statement passwords.
       let result: PipelineState | null = null
-      const attempts = ['', ...savedPasswords]
-      for (const pw of attempts) {
+      for (const pw of ['', ...savedPasswords]) {
         try {
-          result = await runPipeline(file, text, store, setProgress, pw || undefined)
+          result = await runPipeline(file, text, store, setProgress, pw || undefined, { accountId })
           break
         } catch (e) {
           if (e instanceof PdfPasswordError) continue
           throw e
         }
       }
-      if (!result) {
-        // still locked: ask the user
-        setPwFile(file)
-        setRunning(false)
-        setProgress('')
-        return
-      }
-      setState(result)
-      setRows(result.rows)
-      setDetectedCurrency(result.format?.currency)
+      // still locked: ask the user
+      if (!result) setPwFile(file)
+      else showPipeline(result)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(message(e))
     } finally {
       setRunning(false)
       setProgress('')
@@ -132,10 +144,8 @@ export default function ImportPage() {
     setError(null)
     setProgress('Unlocking')
     try {
-      const result = await runPipeline(pwFile, '', store, setProgress, pwValue)
-      setState(result)
-      setRows(result.rows)
-      setDetectedCurrency(result.format?.currency)
+      const result = await runPipeline(pwFile, '', store, setProgress, pwValue, { accountId })
+      showPipeline(result)
       if (pwSave && pwValue) {
         mutate((d) => {
           const list = d.settings.statementPasswords ?? []
@@ -145,7 +155,7 @@ export default function ImportPage() {
       setPwFile(null)
       setPwValue('')
     } catch (e) {
-      setError(e instanceof PdfPasswordError ? 'That password did not work. Try again.' : e instanceof Error ? e.message : String(e))
+      setError(e instanceof PdfPasswordError ? 'That password did not work. Try again.' : message(e))
     } finally {
       setRunning(false)
       setProgress('')
@@ -154,43 +164,51 @@ export default function ImportPage() {
 
   // ---- email ----
   const processEmails = async (inputs: EmailInput[], scannedNote: string) => {
-    setRunning(true)
-    setError(null)
     reset()
+    setRunning(true)
     try {
-      const res = await importEmails(inputs, savedPasswords, setProgress)
-      const cat = categorizeAndDedupe(res.rows, store)
+      const res = await importEmails(inputs, savedPasswords, setProgress, { region: store.settings.region, currency: targetCurrency })
+      const cat = categorizeAndDedupe(res.rows, store, accountId)
+      // Attachments that were locked or damaged are named, never dropped without a word.
+      const notes = attachmentNotes(res)
+      if (cat.length === 0 && res.summaries.length === 0) {
+        setError(['No transactions or statement details were found in these emails.', ...notes].join(' '))
+        return
+      }
       const stages: StageResult[] = [
         { id: 'ingest', label: 'Ingest', detail: scannedNote, ok: true },
-        { id: 'detect', label: 'Detect', detail: `${res.summaries.length} statement summaries`, ok: true },
-        { id: 'extract', label: 'Extract', detail: `${res.rows.length} transactions${res.locked ? `, ${res.locked} attachment(s) still locked` : ''}`, ok: res.rows.length > 0 },
-        { id: 'normalize', label: 'Normalize', detail: `${cat.length} rows`, ok: true },
-        { id: 'dedupe', label: 'Dedupe', detail: `${cat.filter((r) => r.duplicate).length} already in your data`, ok: true },
+        { id: 'detect', label: 'Detect', detail: plural(res.summaries.length, 'statement summary', 'statement summaries'), ok: true },
+        { id: 'extract', label: 'Extract', detail: plural(res.rows.length, 'transaction'), ok: res.rows.length > 0 },
+        { id: 'normalize', label: 'Normalize', detail: plural(cat.length, 'row'), ok: true },
+        { id: 'dedupe', label: 'Dedupe', detail: `${cat.filter((r) => r.duplicate).length} already in ${account?.name ?? 'your data'} or reported twice in these emails`, ok: true },
         { id: 'categorize', label: 'Categorize', detail: `${cat.filter((r) => r.categoryId).length} of ${cat.length} auto-categorized`, ok: true },
       ]
-      applyResult(cat, stages, res.summaries)
+      setRows(cat)
+      setSummaries(res.summaries)
+      setState({ input: { fileName: scannedNote, kind: 'text', text: '' }, rows: cat, stages })
       setDetectedCurrency(res.currency)
-      if (res.locked) setError(`${res.locked} PDF attachment(s) are password protected. Add the password in Settings, Statement passwords, then scan again.`)
-      if (cat.length === 0 && res.summaries.length === 0) setError('No transactions or statement details found in these emails.')
+      setWarnings(notes)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(message(e))
     } finally {
       setRunning(false)
       setProgress('')
     }
   }
 
-  const onEmlFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return
+  const onEmlFiles = async (files: File[]) => {
+    if (files.length === 0) return
+    setError(null)
     setRunning(true)
     setProgress('Reading .eml files')
     try {
       const inputs: EmailInput[] = []
-      for (const f of Array.from(files)) inputs.push(await parseEml(await f.arrayBuffer()))
-      await processEmails(inputs, `${inputs.length} .eml file(s)`)
+      for (const f of files) inputs.push(await parseEml(await f.arrayBuffer()))
+      await processEmails(inputs, plural(inputs.length, '.eml file'))
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(message(e))
       setRunning(false)
+      setProgress('')
     }
   }
 
@@ -200,6 +218,7 @@ export default function ImportPage() {
       setShowInbox(true)
       return
     }
+    setError(null)
     setRunning(true)
     setProgress('Connecting to mailbox')
     try {
@@ -208,27 +227,38 @@ export default function ImportPage() {
       const inputs: EmailInput[] = []
       for (const m of res.messages) {
         try {
-          inputs.push(await parseEml(base64ToArrayBuffer(m.source)))
+          const parsed = await parseEml(base64ToArrayBuffer(m.source))
+          // The message's own Date header when it has one, else what the mail server recorded.
+          inputs.push(parsed.date ? parsed : { ...parsed, date: m.date })
         } catch {
           inputs.push({ from: m.from, subject: m.subject, date: m.date })
         }
       }
-      await processEmails(inputs, `${inputs.length} email(s) from ${cfg.user}`)
+      await processEmails(inputs, `${plural(inputs.length, 'email')} from ${cfg.user}`)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(message(e))
       setRunning(false)
+      setProgress('')
     }
   }
 
+  // ---- review ----
   const runLlm = async () => {
+    const run = ++llmRun.current
     setLlmBusy(true)
     setError(null)
     try {
-      setRows(await llmCategorize(rows, store))
+      const res = await llmCategorize(rows, store)
+      // Discarded, imported or replaced while the model was thinking: the answer has no home.
+      if (run !== llmRun.current) return
+      // Merge into the rows as they are now, not as they were when the model was asked.
+      setRows((cur) => applyAssignments(cur, res.asked, res.assignments))
+      if (res.incomplete) setError(`The model answered ${res.assignments.size} of ${res.asked.length} rows and then stopped. ${res.incomplete}`)
+      else if (res.asked.length > 0 && res.assignments.size === 0) setError('The model did not return a category for any of the rows.')
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (run === llmRun.current) setError(message(e))
     } finally {
-      setLlmBusy(false)
+      if (run === llmRun.current) setLlmBusy(false)
     }
   }
 
@@ -238,48 +268,67 @@ export default function ImportPage() {
   }, [rows])
 
   const commit = () => {
-    if (!accountId) return
-    // Always dedupe at commit: drop any row that exactly matches an existing
-    // transaction in the target account, even if it was re-enabled in review.
-    const built = buildTransactions(rows, accountId)
-    const txs = dropExistingDuplicates(built, store.transactions, accountId)
-    setSkipped(built.length - txs.length)
-    const existing = new Set(store.importRules.map((r) => r.match))
-    const newRules: ImportRule[] = []
-    for (const r of rows) {
-      if (!r.include || !r.categoryId) continue
-      const match = normalizeDesc(r.merchant)
-      if (match.length < 3 || existing.has(match)) continue
-      existing.add(match)
-      newRules.push({ id: newId('rule'), match, categoryId: r.categoryId, merchant: r.merchant, createdAt: Date.now() })
-    }
+    if (!account) return
+    // Every ticked row is imported. A row flagged as already in the account starts
+    // unticked, and ticking it in review is the user's say that it is a separate one.
+    const txs = buildTransactions(rows, account.id)
+    // Only what was set by hand in review becomes a rule, never an unreviewed guess.
+    const taught = rows.filter((r) => r.include && r.edited)
+    let learned = 0
     mutate((d) => {
       d.transactions.push(...txs)
       d.transactions.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
-      d.importRules.push(...newRules)
+      const before = new Set(d.importRules)
+      const rules = learnRules(taught, d.importRules)
+      learned = rules.filter((r) => !before.has(r)).length
+      d.importRules = rules
     })
-    // reset() clears `committed`, so the success count is set after it, not before.
+    const done: Imported = {
+      count: txs.length,
+      account: account.name,
+      left: rows.filter((r) => r.duplicate && !r.include).length,
+      review: txs.filter((t) => t.needsReview).length,
+      learned,
+    }
+    // reset() clears `imported`, so the result is set after it, not before.
     reset()
-    setCommitted(txs.length)
+    setImported(done)
     setPasted('')
     setEmailText('')
   }
 
   const patch = (id: string, p: Partial<CategorizedRow>) => setRows((cur) => cur.map((r) => (r.id === id ? { ...r, ...p } : r)))
 
+  // A change to an amount, a date or the target account changes which rows are already held.
+  const changeAccount = (id: string) => {
+    setPickedAccountId(id)
+    setRows((cur) => recheckDuplicates(cur, store, id))
+  }
+  const flipSign = (id?: string) => {
+    setRows((cur) => recheckDuplicates(cur.map((r) => (id === undefined || r.id === id ? { ...r, amount: -r.amount } : r)), store, accountId))
+    if (id === undefined) setState((s) => (s ? { ...s, signsFlipped: undefined } : s))
+  }
+  const swapDates = () => setRows((cur) => recheckDuplicates(swapDayMonth(cur), store, accountId))
+
   const canEmailAuto = !!window.munora?.scanEmail
+  const openDate = state?.format?.dateAmbiguous ? rows.find((r) => r.altDate) : undefined
 
   return (
     <>
-      {committed !== null && (
+      {imported && (
         <div className="card" style={{ borderColor: 'var(--green)' }}>
           <div className="row" style={{ gap: 10 }}>
             <Check size={18} className="green" />
             <div>
-              <div style={{ fontWeight: 650 }}>Imported {committed} transaction{committed === 1 ? '' : 's'} into {account?.name}</div>
+              <div style={{ fontWeight: 650 }}>Imported {plural(imported.count, 'transaction')} into {imported.account}</div>
               <div className="small muted">
-                {skipped > 0 && `${skipped} row${skipped === 1 ? ' was' : 's were'} already in this account and ${skipped === 1 ? 'was' : 'were'} skipped. `}
-                New merchants were flagged for review, and your confirmed categories were saved as rules for next time.
+                {[
+                  imported.left > 0 && `${plural(imported.left, 'row flagged as a duplicate was', 'rows flagged as duplicates were')} left out.`,
+                  imported.review > 0 && `${imported.review} without a category ${imported.review === 1 ? 'was' : 'were'} flagged for review.`,
+                  imported.learned > 0 && 'The merchants and categories you set were saved as rules for next time.',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
               </div>
             </div>
           </div>
@@ -289,6 +338,13 @@ export default function ImportPage() {
       {!state && !running && !pwFile && (
         <>
           <Seg options={[{ key: 'file', label: 'Statement file' }, { key: 'email', label: 'From email' }]} value={source} onChange={(s) => { setSource(s); setError(null) }} />
+
+          {error && (
+            <div className="notice error" role="alert">
+              <AlertTriangle size={16} />
+              <span>{error}</span>
+            </div>
+          )}
 
           {source === 'file' ? (
             <>
@@ -302,7 +358,17 @@ export default function ImportPage() {
                 <FileUp size={26} style={{ color: 'var(--accent)' }} />
                 <div style={{ fontWeight: 650, marginTop: 8 }}>Drop a bank or mutual fund statement</div>
                 <div className="small muted" style={{ marginTop: 4 }}>PDF, CSV or image. Scanned PDFs are read with OCR, password-protected PDFs will prompt for the password. Nothing leaves your machine.</div>
-                <input ref={fileRef} type="file" accept=".pdf,.csv,.tsv,.txt,image/*" style={{ display: 'none' }} onChange={(e) => e.target.files?.[0] && runFile(e.target.files[0], '')} />
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept=".pdf,.csv,.tsv,.txt,image/*"
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    e.target.value = '' // so choosing the same file again is still a change
+                    if (file) runFile(file, '')
+                  }}
+                />
               </div>
               <div className="card">
                 <div className="card-title">Or paste statement text</div>
@@ -319,12 +385,23 @@ export default function ImportPage() {
                 onClick={() => emlRef.current?.click()}
                 onDragOver={(e) => { e.preventDefault(); setDrag(true) }}
                 onDragLeave={() => setDrag(false)}
-                onDrop={(e) => { e.preventDefault(); setDrag(false); onEmlFiles(e.dataTransfer.files) }}
+                onDrop={(e) => { e.preventDefault(); setDrag(false); onEmlFiles(Array.from(e.dataTransfer.files ?? [])) }}
               >
                 <Mail size={26} style={{ color: 'var(--accent)' }} />
                 <div style={{ fontWeight: 650, marginTop: 8 }}>Drop bank or card emails (.eml)</div>
                 <div className="small muted" style={{ marginTop: 4 }}>Export the email as .eml (or drag it in), or paste its text below. Statement PDFs and transaction alerts are both read. Everything is parsed on your device.</div>
-                <input ref={emlRef} type="file" accept=".eml,message/rfc822" multiple style={{ display: 'none' }} onChange={(e) => onEmlFiles(e.target.files)} />
+                <input
+                  ref={emlRef}
+                  type="file"
+                  accept=".eml,message/rfc822"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? [])
+                    e.target.value = ''
+                    onEmlFiles(files)
+                  }}
+                />
               </div>
 
               {canEmailAuto && (
@@ -373,7 +450,7 @@ export default function ImportPage() {
               <input type="checkbox" className="cb" checked={pwSave} onChange={(e) => setPwSave(e.target.checked)} /> Remember for future statements
             </label>
             <div className="spacer" />
-            <button className="btn" onClick={() => { setPwFile(null); setPwValue('') }}>Cancel</button>
+            <button className="btn" onClick={() => { setPwFile(null); setPwValue(''); setError(null) }}>Cancel</button>
             <button className="btn primary" disabled={!pwValue} onClick={unlock}>Unlock</button>
           </div>
         </div>
@@ -427,19 +504,22 @@ export default function ImportPage() {
 
           <div className="row wrap" style={{ alignItems: 'flex-end' }}>
             <div className="field mt0">
-              <label>Import into account</label>
-              <select className="control" value={accountId} onChange={(e) => setAccountId(e.target.value)}>
-                {store.accounts.filter((a) => !a.hidden).map((a) => (
+              <label htmlFor="import-account">Import into account</label>
+              <select id="import-account" className="control" value={accountId} onChange={(e) => changeAccount(e.target.value)}>
+                {accounts.map((a) => (
                   <option key={a.id} value={a.id}>{a.name}{a.currency ? ` (${a.currency})` : ''}</option>
                 ))}
               </select>
             </div>
             <div className="spacer" />
+            {rows.length > 0 && (
+              <button className="btn" onClick={() => flipSign()} title="Switch every row between money in and money out">Flip all signs</button>
+            )}
             {llmConfigured(store.settings.llm) && (
-              <button className="btn" onClick={runLlm} disabled={llmBusy}>{llmBusy ? 'Asking model' : 'Fill blanks with model'}</button>
+              <button className="btn" onClick={runLlm} disabled={llmBusy || rows.length === 0}>{llmBusy ? 'Asking model' : 'Fill blanks with model'}</button>
             )}
             <button className="btn" onClick={reset}>Discard</button>
-            <button className="btn primary" disabled={stats.included === 0 || !accountId} onClick={commit}>Import {stats.included} transaction{stats.included === 1 ? '' : 's'}</button>
+            <button className="btn primary" disabled={stats.included === 0 || !account} onClick={commit}>Import {plural(stats.included, 'transaction')}</button>
           </div>
 
           {currencyMismatch && (
@@ -452,25 +532,57 @@ export default function ImportPage() {
                     Transactions import in the account's currency, so importing here would record the amounts as {targetCurrency}. Import into an account held in {detectedCurrency} to keep them accurate. Every tab still rolls up to your base currency ({baseCurrency}) using live FX.
                   </div>
                   {matchAccount && (
-                    <button className="btn small" style={{ marginTop: 8 }} onClick={() => setAccountId(matchAccount.id)}>Use {matchAccount.name} ({detectedCurrency})</button>
+                    <button className="btn small" style={{ marginTop: 8 }} onClick={() => changeAccount(matchAccount.id)}>Use {matchAccount.name} ({detectedCurrency})</button>
                   )}
                 </div>
               </div>
             </div>
           )}
 
-          {error && <div className="small red">{error}</div>}
+          {state.signsFlipped && (
+            <div className="notice warn" role="status">
+              <AlertTriangle size={16} />
+              <span>Positive amounts in this file were read as money out, the way card statements list charges. If that is wrong, use Flip all signs.</span>
+            </div>
+          )}
+
+          {openDate && (
+            <div className="notice warn" role="status">
+              <AlertTriangle size={16} />
+              <span>
+                Nothing in this file says whether the day or the month comes first. The first such row is read as {fmtDay(openDate.date)}; it could also be {fmtDay(openDate.altDate!)}.
+              </span>
+              <button className="btn small" onClick={swapDates}>Swap day and month</button>
+            </div>
+          )}
+
+          {warnings.map((w) => (
+            <div className="notice warn" role="status" key={w}>
+              <AlertTriangle size={16} />
+              <span>{w}</span>
+            </div>
+          ))}
+
+          {error && (
+            <div className="notice error" role="alert">
+              <AlertTriangle size={16} />
+              <span>{error}</span>
+            </div>
+          )}
 
           <div className="tx-summary">
-            <b>{rows.length} rows</b>
+            <b>{plural(rows.length, 'row')}</b>
             <span>·</span>
             <span>{stats.categorized} categorized</span>
             <span>·</span>
-            <span>{stats.dupes} duplicates skipped</span>
+            <span>
+              {plural(stats.dupes, 'duplicate')}
+              {stats.dupes > 0 && ' (unticked, tick a row to import it anyway)'}
+            </span>
           </div>
 
           <div className="card table-scroll" style={{ padding: '6px 10px' }}>
-            <table className="plain" style={{ minWidth: 760 }}>
+            <table className="plain" style={{ minWidth: 860 }}>
               <thead>
                 <tr>
                   <th style={{ width: 34 }} />
@@ -478,18 +590,32 @@ export default function ImportPage() {
                   <th style={{ textAlign: 'left' }}>Merchant</th>
                   <th style={{ textAlign: 'left' }}>Category</th>
                   <th>Amount</th>
-                  <th style={{ textAlign: 'left', width: 90 }}>Source</th>
+                  <th style={{ width: 70 }} title="Money moved between your own accounts. Left out of income and spending.">Transfer</th>
+                  <th style={{ textAlign: 'left', width: 120 }}>Source</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((r) => (
                   <tr key={r.id} style={{ opacity: r.include ? 1 : 0.45 }}>
-                    <td><input type="checkbox" className="cb" checked={r.include} onChange={(e) => patch(r.id, { include: e.target.checked })} /></td>
+                    <td><input type="checkbox" className="cb" aria-label={`Import ${r.merchant}`} checked={r.include} onChange={(e) => patch(r.id, { include: e.target.checked })} /></td>
                     <td style={{ textAlign: 'left' }}>{r.date}</td>
-                    <td style={{ textAlign: 'left' }}><input className="control" style={{ width: '100%', padding: '4px 8px' }} value={r.merchant} onChange={(e) => patch(r.id, { merchant: e.target.value })} title={r.raw} /></td>
-                    <td style={{ textAlign: 'left' }}><CategorySelect store={store} value={r.categoryId ?? ''} onChange={(v) => patch(r.id, { categoryId: v || undefined })} /></td>
-                    <td className={r.amount >= 0 ? 'green' : ''} style={{ fontWeight: 600 }}>{fmtMoneyIn(currency, r.amount)}</td>
-                    <td style={{ textAlign: 'left' }}>{r.duplicate ? <span className="badge">Duplicate</span> : <span className={`conf ${r.confidence}`}>{r.source === 'none' ? 'review' : r.source}</span>}</td>
+                    <td style={{ textAlign: 'left' }}>
+                      <input className="control" style={{ width: '100%', padding: '4px 8px' }} aria-label="Merchant" value={r.merchant} onChange={(e) => patch(r.id, { merchant: e.target.value, edited: true })} title={r.raw} />
+                      {r.duplicate && r.duplicateOf && <div className="small muted" style={{ marginTop: 2 }}>{r.duplicateOf}</div>}
+                    </td>
+                    <td style={{ textAlign: 'left' }}><CategorySelect store={store} value={r.categoryId ?? ''} onChange={(v) => patch(r.id, { categoryId: v || undefined, edited: true })} /></td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <span className={r.amount >= 0 ? 'green' : ''} style={{ fontWeight: 600 }}>{fmtMoneyIn(currency, r.amount)}</span>
+                      <button className="btn small" style={{ marginLeft: 8, padding: '1px 6px' }} title="Switch between money in and money out" aria-label={`Switch ${r.merchant} between money in and money out`} onClick={() => flipSign(r.id)}>+/-</button>
+                    </td>
+                    <td><input type="checkbox" className="cb" aria-label={`${r.merchant} is a transfer between your own accounts`} checked={!!r.transfer} onChange={(e) => patch(r.id, { transfer: e.target.checked })} /></td>
+                    <td style={{ textAlign: 'left' }}>
+                      {r.duplicate ? (
+                        <span className="badge" title={r.duplicateOf}>{r.duplicateKind === 'near' ? 'Possible duplicate' : 'Duplicate'}</span>
+                      ) : (
+                        <span className={`conf ${r.edited ? 'high' : r.confidence}`}>{r.edited ? 'edited' : r.source === 'none' ? 'review' : r.source}</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -498,7 +624,7 @@ export default function ImportPage() {
         </>
       )}
 
-      {store.accounts.length === 0 && !state && <EmptyState title="Add an account first" sub="Statements import into an account. Create one on the Accounts page." />}
+      {accounts.length === 0 && !state && <EmptyState title="Add an account first" sub="Statements import into an account. Create one on the Accounts page." />}
     </>
   )
 }

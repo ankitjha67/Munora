@@ -4,7 +4,7 @@ import { ChevronRight } from 'lucide-react'
 import { useStore } from '../lib/store'
 import { useScopedStore, useProfileScope } from '../lib/profiles'
 import { useRange } from '../lib/range'
-import { assetsLiabilities, multiCurrencyInUse, netWorthByProfile, netWorthChange, netWorthSeries } from '../lib/selectors'
+import { assetsLiabilities, currenciesWithoutRate, multiCurrencyInUse, netWorthByProfile, netWorthChange, netWorthSeries } from '../lib/selectors'
 import type { TypeGroupRow } from '../lib/selectors'
 import { Avatar } from '../components/ProfileSwitcher'
 import type { Store } from '../lib/types'
@@ -70,7 +70,10 @@ export default function NetWorthPage() {
       </div>
       {multiCurrencyInUse(store) && (
         <p className="small muted" style={{ margin: '-6px 2px 0' }}>
-          Includes foreign-currency accounts converted at {store.fx ? 'the cached live rates' : '1:1 (no rates yet)'}. Manage in Settings, Currency and live rates.
+          {currenciesWithoutRate(store).length > 0
+            ? `Includes amounts in ${currenciesWithoutRate(store).join(', ')} counted one for one, because no exchange rate is loaded for ${currenciesWithoutRate(store).length === 1 ? 'it' : 'them'}.`
+            : 'Includes foreign-currency accounts converted at the cached live rates.'}{' '}
+          Manage in Settings, Currency and live rates.
         </p>
       )}
 

@@ -4,17 +4,19 @@ import { Plus, Search, Upload, ChevronRight } from 'lucide-react'
 import { useStore, useStoreCtx } from '../lib/store'
 import { useScopedStore } from '../lib/profiles'
 import { useRange } from '../lib/range'
-import { accountById, categoryById, categoryColor, groupOfCategory, merchantColor, toBase } from '../lib/selectors'
+import { useToday } from '../lib/hooks'
+import { accountById, categoryById, categoryColor, futureTx, groupOfCategory, hasUncategorized, merchantColor, reviewTx, toBase, uncategorizedTx } from '../lib/selectors'
 import { fmtMoney } from '../lib/format'
 import { monthLabel } from '../lib/dates'
 import { DEFAULT_PROFILE_ID } from '../lib/types'
 import type { Transaction } from '../lib/types'
+import { parseAmount } from '../lib/txForm'
 import { TxTable } from '../components/TxTable'
-import { TxDrawer, CategorySelect } from '../components/TxDrawer'
+import { TxDrawer, CategorySelect, NO_CATEGORY } from '../components/TxDrawer'
 import { CsvImportModal } from '../components/CsvImport'
 import { UNCATEGORIZED_COLOR } from '../lib/constants'
 
-type Chip = 'all' | 'review' | 'uncategorized' | 'split' | 'hidden'
+type Chip = 'all' | 'review' | 'uncategorized' | 'split' | 'hidden' | 'future'
 type GroupBy = 'none' | 'month' | 'category' | 'group' | 'merchant' | 'account' | 'type' | 'tag' | 'owner' | 'review'
 type SortBy = 'date_desc' | 'date_asc' | 'amt_desc' | 'amt_asc'
 
@@ -24,7 +26,20 @@ const CHIPS: { key: Chip; label: string }[] = [
   { key: 'uncategorized', label: 'Uncategorized' },
   { key: 'split', label: 'Split' },
   { key: 'hidden', label: 'Hidden' },
+  { key: 'future', label: 'Future dated' },
 ]
+
+/**
+ * Filters that are a list of things to deal with, not a view of a period. They cover
+ * every date, so they hold exactly what the sidebar badge counts and nothing is out of
+ * reach because the period on screen does not include it.
+ */
+const ALL_DATES: readonly Chip[] = ['review', 'uncategorized', 'future']
+
+/** Rows drawn per open group before "Show more". */
+const GROUP_PAGE = 100
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 
 const GROUP_OPTIONS: { key: GroupBy; label: string }[] = [
   { key: 'none', label: 'No grouping' },
@@ -52,10 +67,13 @@ export default function TransactionsPage() {
   const store = useScopedStore()
   const { mutate } = useStoreCtx()
   const { range } = useRange()
+  const today = useToday()
   const [params, setParams] = useSearchParams()
 
-  const chip = (params.get('filter') as Chip) ?? 'all'
+  const asked = params.get('filter')
+  const chip: Chip = CHIPS.some((c) => c.key === asked) ? (asked as Chip) : 'all'
   const setChip = (c: Chip) => setParams(c === 'all' ? {} : { filter: c }, { replace: true })
+  const allDates = ALL_DATES.includes(chip)
 
   const [q, setQ] = useState('')
   const [typeF, setTypeF] = useState('all')
@@ -70,33 +88,56 @@ export default function TransactionsPage() {
   const [drawerTx, setDrawerTx] = useState<Transaction | 'new' | null>(null)
   const [csvOpen, setCsvOpen] = useState(false)
   const [limit, setLimit] = useState(400)
-  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set())
+  // Groups open by default while there are few of them; a click on one overrides that.
+  const [groupOpen, setGroupOpen] = useState<Record<string, boolean>>({})
+  const [groupLimits, setGroupLimits] = useState<Record<string, number>>({})
+  const [note, setNote] = useState<string | null>(null)
 
   const cats = categoryById(store)
   const accs = accountById(store)
   const baseAmt = (t: Transaction) => toBase(store, t.accountId, t.amount)
 
+  // A filter can outlive what it points at: the person in view changes, or a category
+  // or tag is deleted. The menu would then read "All" while the list stayed filtered
+  // to nothing, so a choice that no longer exists counts as no choice.
+  const accountFilter = store.accounts.some((a) => a.id === accountF) ? accountF : 'all'
+  const categoryFilter = categoryF === 'none' || cats.has(categoryF) ? categoryF : 'all'
+  const tagFilter = store.tags.some((t) => t.id === tagF) ? tagF : 'all'
+
+  const upcoming = futureTx(store, today)
+
   const filtered = useMemo(() => {
     const needle = q.trim().toLowerCase()
-    const min = amtMin.trim() === '' ? null : Math.abs(Number(amtMin))
-    const max = amtMax.trim() === '' ? null : Math.abs(Number(amtMax))
+    // Amounts are compared in the base currency whichever way round they were typed.
+    const bounds = [parseAmount(amtMin), parseAmount(amtMax)].map((n) => (n === null ? null : Math.abs(n)))
+    const [min, max] = bounds[0] !== null && bounds[1] !== null && bounds[0] > bounds[1] ? [bounds[1], bounds[0]] : bounds
+    const queue =
+      chip === 'uncategorized'
+        ? new Set(uncategorizedTx(store).map((t) => t.id))
+        : chip === 'review'
+          ? new Set(reviewTx(store).map((t) => t.id))
+          : chip === 'future'
+            ? new Set(upcoming.map((t) => t.id))
+            : null
     return store.transactions.filter((t) => {
-      if (t.date < range.start || t.date > range.end) return false
-      if (chip === 'hidden') {
-        if (!t.hidden) return false
-      } else if (t.hidden) return false
-      if (chip === 'review' && !t.needsReview) return false
-      if (chip === 'uncategorized' && (t.categoryId || (t.splits && t.splits.length > 0) || t.transfer)) return false
-      if (chip === 'split' && !(t.splits && t.splits.length > 0)) return false
+      if (queue) {
+        if (!queue.has(t.id)) return false
+      } else {
+        if (t.date < range.start || t.date > range.end) return false
+        if (chip === 'hidden') {
+          if (!t.hidden) return false
+        } else if (t.hidden) return false
+        if (chip === 'split' && !(t.splits && t.splits.length > 0)) return false
+      }
       if (typeF === 'income' && (t.amount <= 0 || t.transfer)) return false
       if (typeF === 'expense' && (t.amount >= 0 || t.transfer)) return false
       if (typeF === 'transfer' && !t.transfer) return false
-      if (accountF !== 'all' && t.accountId !== accountF) return false
-      if (categoryF !== 'all') {
-        const inSplits = t.splits?.some((s) => s.categoryId === categoryF)
-        if (categoryF === 'none' ? t.categoryId || t.splits?.length : t.categoryId !== categoryF && !inSplits) return false
+      if (accountFilter !== 'all' && t.accountId !== accountFilter) return false
+      if (categoryFilter !== 'all') {
+        const inSplits = t.splits?.some((s) => s.categoryId === categoryFilter)
+        if (categoryFilter === 'none' ? !hasUncategorized(t) : t.categoryId !== categoryFilter && !inSplits) return false
       }
-      if (tagF !== 'all' && !t.tagIds?.includes(tagF)) return false
+      if (tagFilter !== 'all' && !t.tagIds?.includes(tagFilter)) return false
       if (min !== null || max !== null) {
         const a = Math.abs(baseAmt(t))
         if (min !== null && a < min) return false
@@ -104,13 +145,13 @@ export default function TransactionsPage() {
       }
       if (needle) {
         const catName = t.categoryId ? (cats.get(t.categoryId)?.name.toLowerCase() ?? '') : ''
-        const hay = `${t.merchant} ${t.notes ?? ''} ${catName} ${Math.abs(t.amount).toFixed(2)}`.toLowerCase()
+        const hay = `${t.merchant} ${t.notes ?? ''} ${t.importedAs ?? ''} ${catName} ${Math.abs(t.amount).toFixed(2)}`.toLowerCase()
         if (!hay.includes(needle)) return false
       }
       return true
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [store, range, chip, typeF, accountF, categoryF, tagF, q, amtMin, amtMax, cats])
+  }, [store, range, chip, typeF, accountFilter, categoryFilter, tagFilter, q, amtMin, amtMax, cats, upcoming])
 
   const sorted = useMemo(() => {
     const arr = [...filtered]
@@ -151,13 +192,16 @@ export default function TransactionsPage() {
         case 'category': {
           if (t.splits && t.splits.length) put('__split', 'Split', UNCATEGORIZED_COLOR, t)
           else if (t.categoryId) put(t.categoryId, cats.get(t.categoryId)?.name ?? 'Unknown', categoryColor(store, t.categoryId), t)
-          else put('__uncat', t.transfer ? 'Transfers' : 'Uncategorized', UNCATEGORIZED_COLOR, t)
+          else if (t.transfer) put('__transfer', 'Transfers', UNCATEGORIZED_COLOR, t)
+          else put('__uncat', 'Uncategorized', UNCATEGORIZED_COLOR, t)
           break
         }
         case 'group': {
           const g = groupOfCategory(store, t.categoryId)
           if (g) put(g.id, g.name, g.color, t)
-          else put('__uncat', t.transfer ? 'Transfers' : 'Uncategorized', UNCATEGORIZED_COLOR, t)
+          else if (t.transfer) put('__transfer', 'Transfers', UNCATEGORIZED_COLOR, t)
+          else if (t.splits && t.splits.length) put('__split', 'Split', UNCATEGORIZED_COLOR, t)
+          else put('__uncat', 'Uncategorized', UNCATEGORIZED_COLOR, t)
           break
         }
         case 'merchant':
@@ -196,12 +240,21 @@ export default function TransactionsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sorted, groupBy, store, cats, accs])
 
-  // Open all groups when there are few; collapse by default when there are many.
+  const groupsOpenByDefault = groups.length <= 10
+  const isOpen = (key: string) => groupOpen[key] ?? groupsOpenByDefault
+
+  // What a bulk action applies to: the ticked rows that are still in the list. A row
+  // ticked before the filters changed is not something the user can see any more, so
+  // "Delete" must not reach it.
+  const active = useMemo(() => {
+    if (selected.size === 0) return selected
+    const out = new Set<string>()
+    for (const t of filtered) if (selected.has(t.id)) out.add(t.id)
+    return out
+  }, [filtered, selected])
   useEffect(() => {
-    if (groupBy === 'none') return
-    setOpenGroups(groups.length <= 10 ? new Set(groups.map((g) => g.key)) : new Set())
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groupBy, groups.length])
+    if (active.size !== selected.size) setSelected(active)
+  }, [active, selected])
 
   const summary = useMemo(() => {
     let inn = 0
@@ -237,27 +290,48 @@ export default function TransactionsPage() {
       return next
     })
 
-  const toggleGroup = (key: string) =>
-    setOpenGroups((cur) => {
-      const next = new Set(cur)
-      if (next.has(key)) next.delete(key)
-      else next.add(key)
-      return next
-    })
+  const toggleGroup = (key: string) => setGroupOpen((cur) => ({ ...cur, [key]: !(cur[key] ?? groupsOpenByDefault) }))
+
+  const changeGrouping = (g: GroupBy) => {
+    setGroupBy(g)
+    setGroupOpen({})
+    setGroupLimits({})
+  }
 
   const bulk = (fn: (t: Transaction) => void) => {
     mutate((d) => {
-      for (const t of d.transactions) if (selected.has(t.id)) fn(t)
+      for (const t of d.transactions) if (active.has(t.id)) fn(t)
     })
     setSelected(new Set())
+    setNote(null)
+  }
+
+  /** Split transactions keep their splits: one category for all would erase them. */
+  const bulkCategory = (choice: string) => {
+    const categoryId = choice === NO_CATEGORY ? undefined : choice
+    let kept = 0
+    mutate((d) => {
+      for (const t of d.transactions) {
+        if (!active.has(t.id)) continue
+        if (t.splits && t.splits.length > 0) {
+          kept++
+          continue
+        }
+        t.categoryId = categoryId
+        t.needsReview = undefined
+      }
+    })
+    setSelected(new Set())
+    setNote(kept > 0 ? `${plural(kept, 'split transaction')} kept ${kept === 1 ? 'its' : 'their'} own categories. Open ${kept === 1 ? 'it' : 'one'} to change how it is split.` : null)
   }
 
   const bulkDelete = () => {
-    if (!window.confirm(`Delete ${selected.size} transactions?`)) return
+    if (!window.confirm(`Delete ${plural(active.size, 'transaction')}? This cannot be undone.`)) return
     mutate((d) => {
-      d.transactions = d.transactions.filter((t) => !selected.has(t.id))
+      d.transactions = d.transactions.filter((t) => !active.has(t.id))
     })
     setSelected(new Set())
+    setNote(null)
   }
 
   const clearFilters = () => {
@@ -270,7 +344,8 @@ export default function TransactionsPage() {
     setAmtMax('')
     setChip('all')
   }
-  const anyFilter = q || typeF !== 'all' || accountF !== 'all' || categoryF !== 'all' || tagF !== 'all' || amtMin || amtMax || chip !== 'all'
+  const anyFilter = q || typeF !== 'all' || accountFilter !== 'all' || categoryFilter !== 'all' || tagFilter !== 'all' || amtMin || amtMax || chip !== 'all'
+  const code = store.settings.currencyCode
 
   return (
     <>
@@ -290,20 +365,20 @@ export default function TransactionsPage() {
 
       <div className="row wrap">
         <div className="chips">
-          {CHIPS.map((c) => (
-            <button key={c.key} className={`chip${chip === c.key ? ' active' : ''}`} onClick={() => setChip(c.key)}>
-              {c.label}
+          {CHIPS.filter((c) => c.key !== 'future' || upcoming.length > 0 || chip === 'future').map((c) => (
+            <button key={c.key} className={`chip${chip === c.key ? ' active' : ''}`} aria-pressed={chip === c.key} onClick={() => setChip(c.key)}>
+              {c.key === 'future' ? `${c.label} (${upcoming.length})` : c.label}
             </button>
           ))}
         </div>
         <div className="spacer" />
-        <select className="control" value={typeF} onChange={(e) => setTypeF(e.target.value)}>
+        <select className="control" aria-label="Type" value={typeF} onChange={(e) => setTypeF(e.target.value)}>
           <option value="all">All types</option>
           <option value="income">Income</option>
           <option value="expense">Expense</option>
           <option value="transfer">Transfers</option>
         </select>
-        <select className="control" value={accountF} onChange={(e) => setAccountF(e.target.value)}>
+        <select className="control" aria-label="Account" value={accountFilter} onChange={(e) => setAccountF(e.target.value)}>
           <option value="all">All accounts</option>
           {store.accounts.map((a) => (
             <option key={a.id} value={a.id}>
@@ -311,7 +386,7 @@ export default function TransactionsPage() {
             </option>
           ))}
         </select>
-        <select className="control" value={categoryF} onChange={(e) => setCategoryF(e.target.value)}>
+        <select className="control" aria-label="Category" value={categoryFilter} onChange={(e) => setCategoryF(e.target.value)}>
           <option value="all">All categories</option>
           <option value="none">Uncategorized</option>
           {store.categoryGroups.map((g) => (
@@ -327,7 +402,7 @@ export default function TransactionsPage() {
           ))}
         </select>
         {store.tags.length > 0 && (
-          <select className="control" value={tagF} onChange={(e) => setTagF(e.target.value)}>
+          <select className="control" aria-label="Tag" value={tagFilter} onChange={(e) => setTagF(e.target.value)}>
             <option value="all">All tags</option>
             {store.tags.map((t) => (
               <option key={t.id} value={t.id}>
@@ -341,7 +416,7 @@ export default function TransactionsPage() {
       <div className="row wrap" style={{ gap: 8 }}>
         <label className="small muted" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           Group by
-          <select className="control" value={groupBy} onChange={(e) => setGroupBy(e.target.value as GroupBy)}>
+          <select className="control" value={groupBy} onChange={(e) => changeGrouping(e.target.value as GroupBy)}>
             {GROUP_OPTIONS.map((o) => (
               <option key={o.key} value={o.key}>
                 {o.label}
@@ -359,9 +434,31 @@ export default function TransactionsPage() {
           </select>
         </label>
         <span className="row" style={{ gap: 4 }}>
-          <input className="control" style={{ width: 96 }} type="number" placeholder="Min amount" value={amtMin} onChange={(e) => setAmtMin(e.target.value)} />
+          <input
+            className="control"
+            style={{ width: 104 }}
+            type="number"
+            min="0"
+            inputMode="decimal"
+            placeholder={`Min ${code}`}
+            aria-label={`Smallest amount in ${code}`}
+            title={`Amounts are compared in ${code}, whichever currency the account is in`}
+            value={amtMin}
+            onChange={(e) => setAmtMin(e.target.value)}
+          />
           <span className="muted small">to</span>
-          <input className="control" style={{ width: 96 }} type="number" placeholder="Max" value={amtMax} onChange={(e) => setAmtMax(e.target.value)} />
+          <input
+            className="control"
+            style={{ width: 104 }}
+            type="number"
+            min="0"
+            inputMode="decimal"
+            placeholder={`Max ${code}`}
+            aria-label={`Largest amount in ${code}`}
+            title={`Amounts are compared in ${code}, whichever currency the account is in`}
+            value={amtMax}
+            onChange={(e) => setAmtMax(e.target.value)}
+          />
         </span>
         {anyFilter && (
           <button className="btn small ghost" onClick={clearFilters}>
@@ -371,7 +468,13 @@ export default function TransactionsPage() {
       </div>
 
       <div className="tx-summary">
-        <b>{filtered.length} transactions</b>
+        <b>{plural(filtered.length, 'transaction')}</b>
+        {allDates && (
+          <>
+            <span>·</span>
+            <span>all dates</span>
+          </>
+        )}
         <span>·</span>
         <span className="in num">{fmtMoney(summary.inn)} in</span>
         <span>·</span>
@@ -379,18 +482,26 @@ export default function TransactionsPage() {
         {groupBy !== 'none' && (
           <>
             <span>·</span>
-            <span>{groups.length} groups</span>
+            <span>{plural(groups.length, 'group')}</span>
           </>
         )}
-        {summary.review > 0 && (
+        {summary.review > 0 && chip !== 'review' && (
           <>
             <span>·</span>
             <button className="review-link" onClick={() => setChip('review')}>
-              {summary.review} need review
+              {summary.review} {summary.review === 1 ? 'needs' : 'need'} review
             </button>
           </>
         )}
       </div>
+      {note && (
+        <div className="notice" role="status">
+          <span>{note}</span>
+          <button className="btn small" onClick={() => setNote(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {groupBy === 'none' ? (
         <div className="card" style={{ padding: '4px 6px' }}>
@@ -399,10 +510,11 @@ export default function TransactionsPage() {
       ) : (
         <div className="card" style={{ padding: '4px 6px' }}>
           {groups.map((g) => {
-            const open = openGroups.has(g.key)
+            const open = isOpen(g.key)
+            const shown = groupLimits[g.key] ?? GROUP_PAGE
             return (
               <div key={g.key}>
-                <div className="tx-group" onClick={() => toggleGroup(g.key)}>
+                <div className="tx-group" role="button" tabIndex={0} aria-expanded={open} onClick={() => toggleGroup(g.key)} onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), toggleGroup(g.key))}>
                   <ChevronRight className={`caret${open ? ' open' : ''}`} />
                   {g.color && <span className="dot" style={{ background: g.color }} />}
                   <span className="g-name">{g.label}</span>
@@ -411,7 +523,17 @@ export default function TransactionsPage() {
                 </div>
                 {open && (
                   <div style={{ paddingBottom: 6 }}>
-                    <TxTable txs={g.txs} selectable selected={selected} onToggle={toggle} onToggleDay={toggleDay} onRowClick={(t) => setDrawerTx(t)} showHead={false} />
+                    <TxTable
+                      txs={g.txs}
+                      selectable
+                      selected={selected}
+                      onToggle={toggle}
+                      onToggleDay={toggleDay}
+                      onRowClick={(t) => setDrawerTx(t)}
+                      showHead={false}
+                      limit={shown}
+                      onShowMore={() => setGroupLimits((cur) => ({ ...cur, [g.key]: shown + GROUP_PAGE * 2 }))}
+                    />
                   </div>
                 )}
               </div>
@@ -421,16 +543,12 @@ export default function TransactionsPage() {
         </div>
       )}
 
-      {selected.size > 0 && (
+      {active.size > 0 && (
         <div className="bulkbar">
           <span className="small" style={{ fontWeight: 650 }}>
-            {selected.size} selected
+            {active.size} selected
           </span>
-          <BulkCategory onApply={(catId) => bulk((t) => {
-            t.categoryId = catId || undefined
-            t.splits = undefined
-            t.needsReview = undefined
-          })} />
+          <BulkCategory onApply={bulkCategory} />
           <button className="btn small" onClick={() => bulk((t) => (t.needsReview = undefined))}>
             Mark reviewed
           </button>
@@ -452,13 +570,14 @@ export default function TransactionsPage() {
   )
 }
 
-function BulkCategory({ onApply }: { onApply: (categoryId: string) => void }) {
+/** Nothing is chosen to begin with, so a stray click cannot strip every category. */
+function BulkCategory({ onApply }: { onApply: (choice: string) => void }) {
   const store = useStore()
   const [val, setVal] = useState('')
   return (
     <span className="row" style={{ gap: 6 }}>
-      <CategorySelect store={store} value={val} onChange={setVal} />
-      <button className="btn small" onClick={() => onApply(val)}>
+      <CategorySelect store={store} value={val} onChange={setVal} placeholder="Choose a category" label="Category for the selected transactions" />
+      <button className="btn small" disabled={val === ''} onClick={() => onApply(val)}>
         Set category
       </button>
     </span>

@@ -22,10 +22,14 @@ function toArrayBuffer(content: unknown): ArrayBuffer {
 
 export async function parseEml(data: ArrayBuffer | string): Promise<ParsedEml> {
   const email = await PostalMime.parse(data)
+  // The Date header as written keeps the sender's own time zone, and with it the calendar
+  // day the bank sent the alert on. postal-mime's `date` is the same instant moved to UTC.
+  const sentHeader = email.headers?.find((h) => h.key === 'date')?.value?.trim()
   return {
     from: email.from?.address ?? email.from?.name ?? '',
     subject: email.subject ?? '',
-    date: email.date ?? undefined,
+    messageId: email.messageId?.trim() || undefined,
+    date: sentHeader || email.date || undefined,
     text: email.text ?? undefined,
     html: email.html ?? undefined,
     attachments: (email.attachments ?? [])

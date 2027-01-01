@@ -15,7 +15,7 @@ prompts are for polishing or exploring variations, not a blocker.
 ## Name
 
 **Chosen: Munora** (applied in `app/src/lib/constants.ts` `APP_NAME` and
-`app/package.json`). It is a short, coined name — no prior finance product or app
+`app/package.json`). It is a short, coined name. No prior finance product or app
 owns it, so it is clean to register a domain and trademark for, unlike the more
 descriptive names in this space, which are heavily taken. To change it, edit
 `APP_NAME`, `package.json` `name`/`productName`/`build.appId`,

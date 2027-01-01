@@ -4,8 +4,13 @@
 
 import type { Plan, PlanKind, Store } from './types'
 import { balancesOn, balanceToBase } from './selectors'
-import { todayISO, monthKey } from './dates'
+import { addMonths, todayISO, monthKey } from './dates'
 import { inflateBy } from './macro'
+import { fxRate } from './fx'
+import { DEFAULT_REAL_RETURN } from './fire'
+
+/** AMFI publishes every NAV in rupees. */
+const FUND_CURRENCY = 'INR'
 
 export const PLAN_KINDS: { key: PlanKind; label: string; note: string }[] = [
   { key: 'retirement', label: 'Retirement', note: 'Income after you stop working' },
@@ -26,12 +31,15 @@ export type NavMap = Map<number, number>
 export interface PlanFundValue {
   code: number
   name: string
+  /** What was put in, in the base currency. */
   invested: number
-  /** Live value when units and a NAV are known, otherwise the invested amount. */
+  /** Live value in the base currency when units, a NAV and a rate are known, otherwise the invested amount. */
   value: number
   /** Gain as a fraction of invested, only when marked to market. */
   gain?: number
   marked: boolean
+  /** Units and a NAV are known but no exchange rate turns rupees into the base currency. */
+  noRate?: boolean
 }
 
 export interface PlanProgress {
@@ -63,7 +71,24 @@ export interface PlanProgress {
   effectiveTarget: number
   /** Inflation rate used, as a fraction, when the target was adjusted. */
   inflationUsed?: number
+  /** The yearly return the projection grows at, as a fraction. */
+  rate: number
 }
+
+/**
+ * The yearly return a goal is projected at when it has none of its own. Goals are in
+ * future money, so the planning return (kept after inflation, for the independence
+ * projection) is put back into nominal terms. With no inflation rate set it is used
+ * as it stands, which errs on the cautious side.
+ */
+export function defaultPlanReturn(store: Store): number {
+  const real = store.settings.expectedReturn ?? DEFAULT_REAL_RETURN
+  const inflation = store.settings.inflationRate
+  return inflation === undefined ? real : (1 + real) * (1 + inflation) - 1
+}
+
+export const planReturn = (store: Store, plan: Plan): number => plan.expectedReturn ?? defaultPlanReturn(store)
+
 
 function monthsBetween(fromISO: string, toMonth: string): number {
   const [fy, fm] = fromISO.slice(0, 7).split('-').map(Number)
@@ -102,10 +127,14 @@ export function planProgress(store: Store, plan: Plan, navs: NavMap): PlanProgre
     fromAccounts += balanceToBase(store, acc, bals.get(acc.id) ?? 0)
   }
 
+  // A NAV is in rupees; everything else about a goal is in the base currency.
+  const base = store.settings.currencyCode
+  const toBase = base === FUND_CURRENCY ? 1 : fxRate(FUND_CURRENCY, base, store.fx)
   const fundValues: PlanFundValue[] = plan.funds.map((f) => {
     const nav = navs.get(f.code)
-    const marked = !!(f.units && nav)
-    const value = marked ? f.units! * nav! : f.invested
+    const priced = !!(f.units && nav)
+    const marked = priced && toBase !== undefined
+    const value = marked ? f.units! * nav! * toBase : f.invested
     return {
       code: f.code,
       name: f.name ?? `Scheme #${f.code}`,
@@ -113,6 +142,7 @@ export function planProgress(store: Store, plan: Plan, navs: NavMap): PlanProgre
       value,
       gain: marked && f.invested > 0 ? value / f.invested - 1 : undefined,
       marked,
+      noRate: priced && !marked ? true : undefined,
     }
   })
   const fromFunds = fundValues.reduce((t, f) => t + f.value, 0)
@@ -120,7 +150,7 @@ export function planProgress(store: Store, plan: Plan, navs: NavMap): PlanProgre
 
   const current = fromAccounts + fromFunds
 
-  const rate = plan.expectedReturn ?? store.settings.expectedReturn ?? 0.07
+  const rate = planReturn(store, plan)
   const monthsLeft = plan.targetDate ? Math.max(0, monthsBetween(today, plan.targetDate)) : null
   const monthly = plan.monthlyContribution ?? 0
 
@@ -159,23 +189,44 @@ export function planProgress(store: Store, plan: Plan, navs: NavMap): PlanProgre
     investedInFunds,
     effectiveTarget: target,
     inflationUsed: inflate ? inflation : undefined,
+    rate,
   }
 }
 
-/** Month-by-month projected value, for the plan's chart. */
-export function planSeries(p: PlanProgress, rate: number): { month: string; value: number; target: number }[] {
+/**
+ * What all the goals hold between them. An account that funds two goals is one pot of
+ * money, so it is counted once here even though each goal shows it in full.
+ */
+export function plansSaved(store: Store, rows: readonly PlanProgress[]): { saved: number; sharedAccounts: number } {
+  const bals = balancesOn(store, todayISO())
+  const uses = new Map<string, number>()
+  for (const r of rows) for (const id of new Set(r.plan.accountIds)) uses.set(id, (uses.get(id) ?? 0) + 1)
+  let saved = 0
+  let sharedAccounts = 0
+  for (const [id, count] of uses) {
+    const acc = store.accounts.find((a) => a.id === id)
+    if (!acc) continue
+    saved += balanceToBase(store, acc, bals.get(id) ?? 0)
+    if (count > 1) sharedAccounts++
+  }
+  for (const r of rows) saved += r.fromFunds
+  return { saved, sharedAccounts }
+}
+
+/**
+ * Projected value from this month to the target month, for the plan's chart. Long
+ * plans are thinned to keep the line readable, but the target month itself is always
+ * the last point: that is the figure the verdict quotes.
+ */
+export function planSeries(p: PlanProgress, rate: number = p.rate, today: string = todayISO()): { month: string; value: number; target: number }[] {
   const months = p.monthsLeft ?? 60
   const monthly = p.plan.monthlyContribution ?? 0
-  const out: { month: string; value: number; target: number }[] = []
-  const start = todayISO().slice(0, 7)
-  const [y0, m0] = start.split('-').map(Number)
-  const step = Math.max(1, Math.ceil(months / 48)) // keep the series readable
-  for (let m = 0; m <= months; m += step) {
-    const total = (y0 * 12 + (m0 - 1)) + m
-    const month = `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, '0')}`
-    out.push({ month, value: futureValue(p.current, monthly, rate, m), target: p.target })
-  }
-  return out
+  const start = monthKey(today)
+  const step = Math.max(1, Math.ceil(months / 48))
+  const offsets: number[] = []
+  for (let m = 0; m < months; m += step) offsets.push(m)
+  offsets.push(months)
+  return offsets.map((m) => ({ month: addMonths(start, m), value: futureValue(p.current, monthly, rate, m), target: p.target }))
 }
 
 export const currentMonth = () => monthKey(todayISO())

@@ -105,6 +105,10 @@ async function openDoc(pdfjs: any, data: ArrayBuffer, password?: string): Promis
   } catch (e) {
     const err = e as { name?: string; code?: number }
     if (err && err.name === 'PasswordException') throw new PdfPasswordError(err.code === 2)
+    // The library's own wording ("Invalid PDF structure") names nothing a person can act on.
+    if (err && err.name === 'InvalidPDFException') {
+      throw new Error('This file could not be read as a PDF. It may be damaged or only partly downloaded. Download it again from the bank and try once more.')
+    }
     throw e
   }
 }
@@ -146,7 +150,16 @@ async function docToText(doc: any, onProgress?: (msg: string) => void): Promise<
 export async function extractPdfBuffer(buf: ArrayBuffer, onProgress?: (msg: string) => void, password?: string): Promise<{ text: string; ocrUsed: boolean }> {
   const pdfjs = await loadPdfjs()
   const doc = await openDoc(pdfjs, buf, password)
-  return docToText(doc, onProgress)
+  try {
+    return await docToText(doc, onProgress)
+  } finally {
+    // Free the parsed document and its worker-side copy: an inbox scan opens one per attachment.
+    try {
+      await doc.destroy()
+    } catch {
+      // already released
+    }
+  }
 }
 
 export async function extractPdf(file: File, onProgress?: (msg: string) => void, password?: string): Promise<{ text: string; ocrUsed: boolean }> {

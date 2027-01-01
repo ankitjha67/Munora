@@ -141,5 +141,6 @@ export function vehiclesForRegion(region: string): { region: Vehicle[]; other: V
   const inRegion = VEHICLES.filter((v) => v.region === region)
   const intl = VEHICLES.filter((v) => v.region === 'INTL')
   const rest = VEHICLES.filter((v) => v.region !== region && v.region !== 'INTL')
-  return { region: [...intl, ...inRegion], other: rest }
+  // For the generic region the two lists are the same one: do not offer each entry twice.
+  return { region: region === 'INTL' ? intl : [...intl, ...inRegion], other: rest }
 }

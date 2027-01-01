@@ -32,6 +32,8 @@ type TermKey =
   | 'loan'
   | 'monthlyPayment'
   | 'paycheckHint'
+  | 'recurring'
+  | 'recurringOne'
 
 const TERMS: Record<Region, Record<TermKey, string>> = {
   US: {
@@ -45,6 +47,8 @@ const TERMS: Record<Region, Record<TermKey, string>> = {
     loan: 'Loans',
     monthlyPayment: 'Monthly payment',
     paycheckHint: 'Paycheck',
+    recurring: 'Recurring investments',
+    recurringOne: 'recurring investment',
   },
   IN: {
     checking: 'Current accounts',
@@ -57,6 +61,8 @@ const TERMS: Record<Region, Record<TermKey, string>> = {
     loan: 'Loans',
     monthlyPayment: 'EMI',
     paycheckHint: 'Salary',
+    recurring: 'SIPs and recurring investments',
+    recurringOne: 'SIP',
   },
   UK: {
     checking: 'Current accounts',
@@ -69,6 +75,8 @@ const TERMS: Record<Region, Record<TermKey, string>> = {
     loan: 'Loans',
     monthlyPayment: 'Monthly repayment',
     paycheckHint: 'Salary',
+    recurring: 'Regular investments',
+    recurringOne: 'regular investment',
   },
   INTL: {
     checking: 'Current accounts',
@@ -81,11 +89,21 @@ const TERMS: Record<Region, Record<TermKey, string>> = {
     loan: 'Loans',
     monthlyPayment: 'Monthly payment',
     paycheckHint: 'Salary',
+    recurring: 'Recurring investments',
+    recurringOne: 'recurring investment',
   },
 }
 
 export function term(key: TermKey): string {
   return TERMS[region][key]
+}
+
+/**
+ * A heading-style term for the middle of a sentence: "Recurring investments" becomes
+ * "recurring investments". An abbreviation keeps its capitals: "SIPs" stays "SIPs".
+ */
+export function inSentence(text: string): string {
+  return /^[A-Z][a-z]/.test(text) ? text[0].toLowerCase() + text.slice(1) : text
 }
 
 /** Region-aware account-type label (replaces the static ACCOUNT_TYPE_LABEL for UI). */

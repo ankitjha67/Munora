@@ -51,8 +51,6 @@ export const PALETTE = [
 ]
 
 export const UNCATEGORIZED_COLOR = '#94A3B8'
-export const INCOME_COLOR = '#16A34A'
-export const ACCENT = '#4F46E5'
 
 export const RELATIONSHIPS = ['Self', 'Spouse', 'Partner', 'Child', 'Parent', 'Other']
 

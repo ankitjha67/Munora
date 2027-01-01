@@ -2,14 +2,14 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ChevronDown, ChevronRight, Pencil, Users, Plus } from 'lucide-react'
 import { useStore } from '../lib/store'
-import { balancesOn, balanceToBase, accountById } from '../lib/selectors'
+import { useToday } from '../lib/hooks'
+import { balancesOn, balanceToBase } from '../lib/selectors'
 import { fmtMoney, fmtMoneyIn, fmtPct } from '../lib/format'
-import { todayISO } from '../lib/dates'
 import { ACCOUNT_TYPE_LABEL, LIABILITY_TYPES } from '../lib/constants'
 import { DEFAULT_PROFILE_ID } from '../lib/types'
 import { vehicleLabel } from '../lib/vehicles'
 import { Avatar } from '../components/ProfileSwitcher'
-import { StatCard, EmptyState } from '../components/ui'
+import { StatCard, EmptyState, pressable } from '../components/ui'
 import type { Account, Profile } from '../lib/types'
 
 const INVESTMENT_TYPES = ['investment', 'retirement'] as const
@@ -20,17 +20,14 @@ interface PersonRoll {
   assets: number
   liabilities: number
   net: number
-  invested: number
-  owed: number
 }
 
 export default function HouseholdPage() {
   const store = useStore()
-  const today = todayISO()
+  const today = useToday()
   const [open, setOpen] = useState<string | null>(null)
 
   const bals = useMemo(() => balancesOn(store, today), [store, today])
-  const accts = accountById(store)
 
   /** Balance of one account converted to the base currency. */
   const baseOf = (a: Account) => balanceToBase(store, a, bals.get(a.id) ?? 0)
@@ -40,16 +37,12 @@ export default function HouseholdPage() {
       const owned = store.accounts.filter((a) => !a.hidden && (a.profileId ?? DEFAULT_PROFILE_ID) === profile.id)
       let assets = 0
       let liabilities = 0
-      let invested = 0
-      let owed = 0
       for (const a of owned) {
         const b = baseOf(a)
         if (b >= 0) assets += b
         else liabilities += -b
-        if ((INVESTMENT_TYPES as readonly string[]).includes(a.type)) invested += Math.max(0, b)
-        if ((LIABILITY_TYPES as readonly string[]).includes(a.type)) owed += Math.max(0, -b)
       }
-      return { profile, accounts: owned, assets, liabilities, net: assets - liabilities, invested, owed }
+      return { profile, accounts: owned, assets, liabilities, net: assets - liabilities }
     })
     return rows.filter((r) => r.accounts.length > 0).sort((a, b) => b.net - a.net)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -58,8 +51,8 @@ export default function HouseholdPage() {
   const total = useMemo(
     () =>
       people.reduce(
-        (t, p) => ({ assets: t.assets + p.assets, liabilities: t.liabilities + p.liabilities, invested: t.invested + p.invested, owed: t.owed + p.owed }),
-        { assets: 0, liabilities: 0, invested: 0, owed: 0 },
+        (t, p) => ({ assets: t.assets + p.assets, liabilities: t.liabilities + p.liabilities }),
+        { assets: 0, liabilities: 0 },
       ),
     [people],
   )
@@ -76,6 +69,11 @@ export default function HouseholdPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [store, bals],
   )
+
+  // Each card's headline is the sum of the rows listed under it, so the two always agree.
+  const investedTotal = investments.reduce((a, x) => a + x.base, 0)
+  const loansTotal = loans.reduce((a, x) => a + x.base, 0)
+  const shownAccounts = store.accounts.filter((a) => !a.hidden).length
 
   const nameOf = (id?: string) => store.profiles.find((p) => p.id === (id ?? DEFAULT_PROFILE_ID))
   const householdName = store.households[0]?.name
@@ -97,10 +95,14 @@ export default function HouseholdPage() {
       </p>
 
       <div className="stat-grid">
-        <StatCard label="Household net worth" value={fmtMoney(net, 0)} sub={`${people.length} people · ${store.accounts.filter((a) => !a.hidden).length} accounts`} />
+        <StatCard
+          label="Household net worth"
+          value={fmtMoney(net, 0)}
+          sub={`${people.length} ${people.length === 1 ? 'person' : 'people'} · ${shownAccounts} ${shownAccounts === 1 ? 'account' : 'accounts'}`}
+        />
         <StatCard label="Combined assets" value={fmtMoney(total.assets, 0)} valueClass="green" />
         <StatCard label="Combined debt" value={fmtMoney(total.liabilities, 0)} valueClass={total.liabilities > 0 ? 'red' : ''} />
-        <StatCard label="Invested" value={fmtMoney(total.invested, 0)} sub={net > 0 ? `${fmtPct(total.invested / Math.max(1, total.assets))} of assets` : undefined} />
+        <StatCard label="Invested" value={fmtMoney(investedTotal, 0)} sub={total.assets > 0 && investedTotal > 0 ? `${fmtPct(investedTotal / total.assets)} of assets` : undefined} />
       </div>
 
       {/* ---- per person ---- */}
@@ -116,7 +118,7 @@ export default function HouseholdPage() {
           const share = net > 0 ? p.net / net : 0
           return (
             <div key={p.profile.id} className="hh-person">
-              <div className="hh-head" onClick={() => setOpen(expanded ? null : p.profile.id)}>
+              <div className="hh-head" {...pressable(() => setOpen(expanded ? null : p.profile.id))} aria-expanded={expanded}>
                 <span className="hh-chev">{expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}</span>
                 <Avatar name={p.profile.name} color={p.profile.color} />
                 <span className="grow">
@@ -168,7 +170,7 @@ export default function HouseholdPage() {
             <p className="card-sub">No investment or retirement accounts yet.</p>
           ) : (
             <>
-              <div className="hh-total">{fmtMoney(total.invested, 0)}</div>
+              <div className="hh-total">{fmtMoney(investedTotal, 0)}</div>
               <div className="hh-list">
                 {investments.map(({ a, base }) => {
                   const owner = nameOf(a.profileId)
@@ -191,10 +193,10 @@ export default function HouseholdPage() {
         <div className="card">
           <div className="card-title">Loans across the household</div>
           {loans.length === 0 ? (
-            <p className="card-sub">No outstanding loans or card balances. </p>
+            <p className="card-sub">No outstanding loans or card balances.</p>
           ) : (
             <>
-              <div className="hh-total red">{fmtMoney(total.liabilities, 0)}</div>
+              <div className="hh-total red">{fmtMoney(loansTotal, 0)}</div>
               <div className="hh-list">
                 {loans.map(({ a, base }) => {
                   const owner = nameOf(a.profileId)
@@ -202,7 +204,7 @@ export default function HouseholdPage() {
                     <div key={a.id} className="hh-acct">
                       <span className="grow">
                         <div>{a.name}</div>
-                        <div className="small muted">{[ACCOUNT_TYPE_LABEL[a.type], owner?.name, a.interestRate ? `${a.interestRate}%` : ''].filter(Boolean).join(' · ')}</div>
+                        <div className="small muted">{[ACCOUNT_TYPE_LABEL[a.type], owner?.name, a.interestRate !== undefined ? `${a.interestRate}%` : ''].filter(Boolean).join(' · ')}</div>
                       </span>
                       <span className="num red">{fmtMoney(base, 0)}</span>
                       <Link className="iconbtn" to={`/accounts?edit=${a.id}`} title={`Edit ${a.name}`} aria-label={`Edit ${a.name}`}>

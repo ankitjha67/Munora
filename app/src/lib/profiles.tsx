@@ -16,7 +16,11 @@ interface ProfileContextValue {
 const Ctx = createContext<ProfileContextValue | null>(null)
 
 export function ProfileProvider({ children }: { children: ReactNode }) {
-  const [scope, setScope] = useState('all')
+  const store = useStore()
+  const [chosen, setScope] = useState('all')
+  // The selected person can be removed, or another data file restored, while their view
+  // is open. Fall back to everyone instead of showing an empty app with no way out.
+  const scope = chosen === 'all' || store.profiles.some((p) => p.id === chosen) ? chosen : 'all'
   const value = useMemo(() => ({ scope, setScope }), [scope])
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }
@@ -36,7 +40,11 @@ export function useScopedStore(): Store {
 
 const scopedCache = new WeakMap<Store, Map<string, Store>>()
 
-/** A view of the store limited to one profile's accounts (and their transactions/properties). */
+/**
+ * A view of the store limited to one profile's accounts, with the transactions,
+ * holdings, recurring investments and properties that belong to them. Read-only: changes always go through
+ * `mutate`, which works on the whole store.
+ */
 export function scopedStore(base: Store, scope: string): Store {
   if (scope === 'all') return base
   let m = scopedCache.get(base)
@@ -54,7 +62,9 @@ export function scopedStore(base: Store, scope: string): Store {
   const properties = base.properties.filter(
     (p) => owns(p.profileId) || (p.valuationAccountId && accountIds.has(p.valuationAccountId)),
   )
-  const scoped: Store = { ...base, accounts, transactions, properties }
+  const holdings = base.holdings?.filter((h) => accountIds.has(h.accountId))
+  const recurring = base.recurring?.filter((p) => accountIds.has(p.accountId))
+  const scoped: Store = { ...base, accounts, transactions, properties, holdings, recurring }
   m.set(scope, scoped)
   return scoped
 }

@@ -10,6 +10,15 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
 }
 
+// One version number for every platform: read it from package.json, so the APK can
+// never be released with a stale version. The code must rise with every release:
+// 0.1.0 is 100, 0.2.3 is 203, 1.4.0 is 10400.
+def packageJson = new groovy.json.JsonSlurper().parse(rootProject.file("../package.json"))
+def appVersionName = packageJson.version as String
+def versionParts = appVersionName.tokenize('.-+').take(3).collect { it.isInteger() ? it.toInteger() : 0 }
+while (versionParts.size() < 3) versionParts.add(0)
+def appVersionCode = versionParts[0] * 10000 + versionParts[1] * 100 + versionParts[2]
+
 android {
     namespace "com.munora.app"
     compileSdk rootProject.ext.compileSdkVersion
@@ -17,8 +26,8 @@ android {
         applicationId "com.munora.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "0.1.0"
+        versionCode appVersionCode
+        versionName appVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

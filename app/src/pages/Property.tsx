@@ -5,11 +5,11 @@ import { useParams } from 'react-router-dom'
 import { ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts'
 import { useScopedStore } from '../lib/profiles'
 import { useRange } from '../lib/range'
-import { propertyStats, flowsInRange } from '../lib/selectors'
+import { propertyStats } from '../lib/selectors'
 import { propertyPerformance, areaUnitLabel } from '../lib/property'
 import ValuationDrawer from '../components/ValuationDrawer'
 import { fmtCompact, fmtMoney, fmtMoneySigned, fmtPct } from '../lib/format'
-import { monthLabel, todayISO, presetRange } from '../lib/dates'
+import { monthLabel, todayISO } from '../lib/dates'
 import { StatCard, BarList, EmptyState } from '../components/ui'
 import { chartTooltipStyle, tv } from '../components/charts'
 import type { TooltipName, TooltipValue } from '../components/charts'
@@ -24,7 +24,8 @@ export default function PropertyPage() {
   const { id } = useParams()
   const [allTx, setAllTx] = useState(false)
   const [editTx, setEditTx] = useState<Transaction | null>(null)
-  const [valuing, setValuing] = useState(false)
+  // Remembers which property is being valued, so moving to another property closes the drawer.
+  const [valuingId, setValuingId] = useState<string | null>(null)
 
   const property = store.properties.find((p) => p.id === id)
   const stats = useMemo(() => (property ? propertyStats(store, property, range, todayISO()) : null), [store, property, range])
@@ -57,7 +58,7 @@ export default function PropertyPage() {
         />
       </div>
 
-      <PerformanceCard property={property} onRecord={() => setValuing(true)} />
+      <PerformanceCard property={property} onRecord={() => setValuingId(property.id)} />
 
       <div className="card">
         <div className="card-title">Monthly cash flow</div>
@@ -75,7 +76,7 @@ export default function PropertyPage() {
               <Legend formatter={(v) => (v === 'income' ? 'Income' : v === 'expense' ? 'Expenses' : 'Net')} iconType="circle" iconSize={8} />
               <Bar dataKey="income" stackId="a" fill="#2F9E44" radius={[4, 4, 0, 0]} />
               <Bar dataKey="expense" stackId="a" fill="#E8590C" radius={[4, 4, 0, 0]} />
-              <Line dataKey="net" stroke="#211D16" strokeWidth={2} dot={{ r: 2 }} />
+              <Line dataKey="net" stroke="var(--ink)" strokeWidth={2} dot={{ r: 2 }} />
             </ComposedChart>
           </ResponsiveContainer>
         </div>
@@ -103,37 +104,31 @@ export default function PropertyPage() {
         </div>
       </div>
 
-      {allTx && <TxListModal title={`${property.name}, transactions`} txs={stats.transactions} onClose={() => setAllTx(false)} />}
+      {allTx && <TxListModal title={`${property.name}, transactions`} txs={stats.transactions} total={stats.net} onClose={() => setAllTx(false)} />}
       {editTx && <TxDrawer tx={editTx} onClose={() => setEditTx(null)} key={editTx.id} />}
-      {valuing && <ValuationCapture property={property} onClose={() => setValuing(false)} />}
+      {valuingId === property.id && <ValuationCapture key={property.id} property={property} onClose={() => setValuingId(null)} />}
     </>
   )
 }
 
 /** Wraps the drawer so it always gets freshly computed performance figures. */
 function ValuationCapture({ property, onClose }: { property: Property; onClose: () => void }) {
-  const store = useScopedStore()
   const perf = usePerformance(property)
-  void store
   return <ValuationDrawer property={property} perf={perf} onClose={onClose} />
 }
 
-/** Rent and running costs over the last 12 months, plus the investment roll-up. */
+/** Rent and running costs at a yearly rate, plus the investment roll-up. */
 function usePerformance(property: Property) {
   const store = useScopedStore()
-  return useMemo(() => {
-    const r12 = presetRange('last_12')
-    let rent = 0
-    let costs = 0
-    for (const f of flowsInRange(store, r12)) {
-      if (property.incomeCategoryId && f.categoryId === property.incomeCategoryId && f.base > 0) rent += f.base
-      else if (property.expenseGroupId) {
-        const cat = store.categories.find((c) => c.id === f.categoryId)
-        if (cat && cat.groupId === property.expenseGroupId && f.base < 0) costs += -f.base
-      }
-    }
-    return propertyPerformance(store, property, rent, costs)
-  }, [store, property])
+  return useMemo(() => propertyPerformance(store, property), [store, property])
+}
+
+/** Where the yearly rent and cost figures come from, in words. */
+function runningBasis(months: number): string {
+  if (months <= 0) return 'No rent or costs are recorded for this property yet.'
+  if (months >= 12) return 'Rent and costs cover the last 12 whole months.'
+  if (months >= 1) return `Rent and costs are scaled up to a year from the ${months} whole month${months === 1 ? '' : 's'} recorded so far.`
+  return 'Rent and costs are scaled up to a year from this month so far, so treat the yields as a rough first guess.'
 }
 
 function PerformanceCard({ property, onRecord }: { property: Property; onRecord: () => void }) {
@@ -176,18 +171,31 @@ function PerformanceCard({ property, onRecord }: { property: Property; onRecord:
               <div className="macro-val">{fmtMoney(perf.equity, 0)}</div>
               <div className="small muted">{perf.ltv !== undefined ? `${fmtPct(perf.ltv, 0)} still owed` : 'no mortgage linked'}</div>
             </div>
-            <div className="macro-cell">
-              <div className="small muted">Gross yield</div>
-              <div className="macro-val">{perf.grossYield === undefined ? 'n/a' : `${(perf.grossYield * 100).toFixed(1)}%`}</div>
-              <div className="small muted">{fmtMoney(perf.annualRent, 0)} rent / yr</div>
-            </div>
-            <div className="macro-cell">
-              <div className="small muted">Net yield</div>
-              <div className={`macro-val ${perf.netYield !== undefined && perf.netYield < 0 ? 'red' : ''}`}>
-                {perf.netYield === undefined ? 'n/a' : `${(perf.netYield * 100).toFixed(1)}%`}
+            {property.incomeCategoryId || perf.annualRent > 0 ? (
+              <>
+                <div className="macro-cell">
+                  <div className="small muted">Gross yield</div>
+                  <div className="macro-val">{perf.grossYield === undefined ? 'n/a' : `${(perf.grossYield * 100).toFixed(1)}%`}</div>
+                  <div className="small muted">{fmtMoney(perf.annualRent, 0)} rent a year</div>
+                </div>
+                <div className="macro-cell">
+                  <div className="small muted">Net yield</div>
+                  <div className={`macro-val ${perf.netYield !== undefined && perf.netYield < 0 ? 'red' : ''}`}>
+                    {perf.netYield === undefined ? 'n/a' : `${(perf.netYield * 100).toFixed(1)}%`}
+                  </div>
+                  <div className="small muted">after {fmtMoney(perf.annualCosts, 0)} costs a year</div>
+                </div>
+              </>
+            ) : (
+              // A home that earns no rent has no yield to speak of: what it costs to run is the figure that means something.
+              <div className="macro-cell">
+                <div className="small muted">Running costs</div>
+                <div className="macro-val">{fmtMoney(perf.annualCosts, 0)}</div>
+                <div className="small muted">
+                  {perf.value > 0 && perf.annualCosts > 0 ? `a year, ${((perf.annualCosts / perf.value) * 100).toFixed(1)}% of its value` : 'a year'}
+                </div>
               </div>
-              <div className="small muted">after {fmtMoney(perf.annualCosts, 0)} costs</div>
-            </div>
+            )}
             {perf.ratePerArea !== undefined && (
               <div className="macro-cell">
                 <div className="small muted">Value per {areaUnitLabel(property.areaUnit)}</div>
@@ -212,7 +220,9 @@ function PerformanceCard({ property, onRecord }: { property: Property; onRecord:
           )}
 
           <p className="small muted" style={{ marginTop: 10 }}>
-            Valuations are your own figures, not a live market feed. Rent and costs cover the last 12 months.
+            Valuations are your own figures, not a live market feed. {runningBasis(perf.runningMonths)}
+            {perf.annualPrincipal > 0 &&
+              ` Mortgage principal repaid (about ${fmtMoney(perf.annualPrincipal, 0)} a year) builds equity, so it is left out of costs; the interest is counted.`}
           </p>
         </>
       )}

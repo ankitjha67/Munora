@@ -1,37 +1,45 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
 import { Search, Star, RefreshCw, Loader2, Layers } from 'lucide-react'
 import { useStore, useStoreCtx } from '../lib/store'
-import { useDebounced } from '../lib/hooks'
+import { useAsyncSearch, useToday } from '../lib/hooks'
 import {
   EXPLORE_CATEGORIES,
   WATCH_TTL_MS,
+  armExplore,
   computeReturns,
+  exploreArmed,
   exploreCategory,
+  exploreStale,
   fmtInr,
   fmtRet,
   getScheme,
   loadExploreCache,
   loadLastScan,
   loadWatchSummaries,
+  navFreshness,
   newScanStale,
   sampleNavs,
   saveExploreCache,
   saveWatchSummary,
   scanNewSchemes,
-  searchSchemes,
+  scanRunning,
+  searchFunds,
+  shiftMonths,
 } from '../lib/mf'
-import type { ExploreRow, MfReturns, MfScheme, MfSearchResult, NewScanResult, WatchSummary } from '../lib/mf'
+import type { ExploreCategory, ExploreResult, MfScheme, NewScanResult, WatchSummary } from '../lib/mf'
 import { Seg, Modal, EmptyState } from '../components/ui'
 import FundOverlapPage from './FundOverlap'
 import { chartTooltipStyle, tv } from '../components/charts'
 import type { TooltipValue } from '../components/charts'
 import { monthLabel, monthKey } from '../lib/dates'
-import { fmtDay, fmtTime } from '../lib/format'
+import { fmtDateTime, fmtDay, fmtDayShort, fmtNum, fmtWhen } from '../lib/format'
 
 const DISCLAIMER = 'Data: AMFI via mfapi.in (NAVs in ₹, updated once daily). Rankings are trailing-return data screens, not investment advice. Past performance does not predict future returns.'
 
 type Tab = 'explore' | 'search' | 'watchlist' | 'new' | 'overlap'
+
+const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 
 /**
  * Funds you have ticked for comparison, shared by every tab so you can gather
@@ -99,7 +107,7 @@ export default function MutualFundsPage() {
       {tab === 'watchlist' && <WatchlistTab onOpen={setOpenCode} onExplore={() => setTab('explore')} compare={compare} />}
       {tab === 'explore' && <ExploreTab onOpen={setOpenCode} compare={compare} />}
       {tab === 'new' && <NewListingsTab onOpen={setOpenCode} compare={compare} />}
-      {tab === 'overlap' && <FundOverlapPage codes={compareCodes} onCodes={setCompareCodes} />}
+      {tab === 'overlap' && <FundOverlapPage codes={compareCodes} onCodes={setCompareCodes} onBrowse={() => setTab('search')} />}
 
       {tab !== 'overlap' && <div className="disclaimer">{DISCLAIMER}</div>}
 
@@ -111,31 +119,8 @@ export default function MutualFundsPage() {
 // ---------------- Search ----------------
 function SearchTab({ onOpen, compare }: { onOpen: (code: number) => void; compare: Compare }) {
   const [q, setQ] = useState('')
-  const dq = useDebounced(q, 400)
-  const [results, setResults] = useState<MfSearchResult[]>([])
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (dq.trim().length < 3) {
-      setResults([])
-      setError(null)
-      return
-    }
-    let alive = true
-    setBusy(true)
-    searchSchemes(dq.trim())
-      .then((r) => {
-        if (!alive) return
-        setResults(r.slice(0, 40))
-        setError(null)
-      })
-      .catch((e) => alive && setError(String(e.message ?? e)))
-      .finally(() => alive && setBusy(false))
-    return () => {
-      alive = false
-    }
-  }, [dq])
+  const search = useAsyncSearch(q, searchFunds)
+  const results = search.results.slice(0, 40)
 
   return (
     <div className="card" style={{ padding: '14px 16px' }}>
@@ -144,10 +129,10 @@ function SearchTab({ onOpen, compare }: { onOpen: (code: number) => void; compar
         <input className="control" placeholder="Search any scheme, e.g. 'parag parikh flexi', 'nifty index', 'hdfc liquid'" value={q} onChange={(e) => setQ(e.target.value)} autoFocus />
       </div>
       <div style={{ marginTop: 10 }}>
-        {busy && <BusyRow label="Searching AMFI schemes…" />}
-        {error && <div className="small red" style={{ padding: 8 }}>{error}, check your internet connection.</div>}
-        {!busy && !error && dq.trim().length >= 3 && results.length === 0 && <EmptyState title="No schemes matched" sub="Try fewer words, the search matches scheme names." />}
-        {!busy && dq.trim().length < 3 && <div className="small muted" style={{ padding: 8 }}>Type at least 3 characters. Searches all ~40,000 AMFI schemes: equity, debt, hybrid, ELSS, index, liquid, gold and more.</div>}
+        {search.busy && <BusyRow label="Searching AMFI schemes…" />}
+        {search.error && <div className="small red" style={{ padding: 8 }}>{search.error}</div>}
+        {search.done && !search.error && results.length === 0 && <EmptyState title="No schemes matched" sub="Try fewer words. The search matches scheme names." />}
+        {q.trim().length < 3 && <div className="small muted" style={{ padding: 8 }}>Type at least 3 characters. Searches every scheme AMFI lists: equity, debt, hybrid, ELSS, index, liquid, gold and more.</div>}
         {results.map((r) => (
           <div key={r.schemeCode} className="mf-row" style={{ gridTemplateColumns: '1fr auto' }} onClick={() => onOpen(r.schemeCode)}>
             <span>
@@ -173,7 +158,11 @@ interface WatchRow {
 function WatchlistTab({ onOpen, onExplore, compare }: { onOpen: (code: number) => void; onExplore: () => void; compare: Compare }) {
   const store = useStore()
   const { mutate } = useStoreCtx()
-  const codes = useMemo(() => store.investing?.mfWatchlist ?? [], [store])
+  const today = useToday()
+  // Every change to the store makes a new watchlist array, so follow the codes in it,
+  // not the array: otherwise any edit anywhere would reload every fund here.
+  const codesKey = (store.investing?.mfWatchlist ?? []).join(',')
+  const codes = useMemo(() => (codesKey ? codesKey.split(',').map(Number) : []), [codesKey])
   const [rows, setRows] = useState<WatchRow[]>([])
 
   // Paint instantly from the persisted summary cache, then refetch whatever is stale.
@@ -197,7 +186,7 @@ function WatchlistTab({ onOpen, onExplore, compare }: { onOpen: (code: number) =
             saveWatchSummary(summary)
             setRows((cur) => cur.map((r) => (r.code === code ? { code, summary } : r)))
           })
-          .catch((e) => setRows((cur) => cur.map((r) => (r.code === code ? { ...r, refreshing: false, error: String(e.message ?? e) } : r))))
+          .catch((e: unknown) => setRows((cur) => cur.map((r) => (r.code === code ? { ...r, refreshing: false, error: reason(e) } : r))))
       }
     },
     [codes],
@@ -218,7 +207,7 @@ function WatchlistTab({ onOpen, onExplore, compare }: { onOpen: (code: number) =
 
   const remove = (code: number) =>
     mutate((d) => {
-      d.investing = { mfWatchlist: (d.investing?.mfWatchlist ?? []).filter((c) => c !== code) }
+      d.investing = { ...d.investing, mfWatchlist: (d.investing?.mfWatchlist ?? []).filter((c) => c !== code) }
     })
 
   if (codes.length === 0)
@@ -237,15 +226,17 @@ function WatchlistTab({ onOpen, onExplore, compare }: { onOpen: (code: number) =
   const anyRefreshing = rows.some((r) => r.refreshing)
 
   return (
-    <div className="card" style={{ padding: '6px 10px', overflowX: 'auto' }}>
+    <div className="card" style={{ padding: '6px 10px' }}>
       <div className="row" style={{ padding: '8px 10px 2px' }}>
-        <span className="small muted">{asOf ? `NAVs as of ${fmtDay(asOf)}` : 'Loading NAVs…'}{anyRefreshing ? ' · refreshing…' : ''}</span>
+        <span className="small muted">{asOf ? `NAVs as of ${fmtDay(asOf)}` : anyRefreshing ? 'Loading NAVs…' : 'No NAVs loaded'}{asOf && anyRefreshing ? ' · refreshing…' : ''}</span>
         <div className="spacer" />
         <button className="btn small" onClick={() => load(true)} disabled={anyRefreshing}>
           <RefreshCw size={13} /> Refresh NAVs
         </button>
       </div>
-      <table className="plain" style={{ minWidth: 720 }}>
+      {/* Only the table scrolls sideways: the heading and the note stay put. */}
+      <div className="table-scroll">
+      <table className="plain fund-table" style={{ minWidth: 720 }}>
         <thead>
           <tr>
             <th style={{ minWidth: 260 }}>Fund</th>
@@ -260,32 +251,43 @@ function WatchlistTab({ onOpen, onExplore, compare }: { onOpen: (code: number) =
           </tr>
         </thead>
         <tbody>
-          {sorted.map((r) => (
-            <tr key={r.code} style={{ cursor: 'pointer' }} onClick={() => onOpen(r.code)}>
-              <td style={{ maxWidth: 380 }}>
-                <div className="f-name">{r.summary?.name ?? `Scheme #${r.code}`}</div>
-                <div className="f-sub">
-                  {r.error ? <span className="red">{r.error}</span> : r.summary ? `${r.summary.fundHouse} · ${r.summary.category}` : 'Loading…'}
-                </div>
-              </td>
-              <td className="num">{r.summary ? fmtInr(r.summary.returns.latest) : '…'}</td>
-              <RetCell v={r.summary?.returns.r1m} />
-              <RetCell v={r.summary?.returns.r6m} />
-              <RetCell v={r.summary?.returns.r1y} />
-              <RetCell v={r.summary?.returns.r3y} />
-              <RetCell v={r.summary?.returns.r5y} />
-              <td><CompareBox code={r.code} compare={compare} /></td>
-              <td onClick={(e) => { e.stopPropagation(); remove(r.code) }}>
-                <button className="iconbtn" title="Remove from watchlist">
-                  <Star fill="var(--accent)" color="var(--accent)" size={15} />
-                </button>
-              </td>
-            </tr>
-          ))}
+          {sorted.map((r) => {
+            const navDate = r.summary?.returns.latestDate ?? ''
+            // A fund whose NAV trails the others gets its own date, so an old price is
+            // never read as today's; one that stopped publishing is called out.
+            const fresh = r.summary ? navFreshness(navDate, asOf, today) : 'current'
+            return (
+              <tr key={r.code} style={{ cursor: 'pointer' }} onClick={() => onOpen(r.code)}>
+                <td style={{ maxWidth: 380 }}>
+                  <div className="f-name">{r.summary?.name ?? `Scheme #${r.code}`}</div>
+                  <div className="f-sub">
+                    {r.error ? <span className="red">{r.error}</span> : r.summary ? `${r.summary.fundHouse} · ${r.summary.category}` : 'Loading…'}
+                  </div>
+                </td>
+                <td className="num">
+                  {r.summary ? (navDate ? fmtInr(r.summary.returns.latest) : 'n/a') : '…'}
+                  {fresh === 'behind' && <div className="small muted">{fmtDayShort(navDate)}</div>}
+                  {fresh === 'stopped' && <div className="small red">{navDate ? `No NAV since ${fmtDay(navDate)}` : 'No NAV published'}</div>}
+                </td>
+                <RetCell v={r.summary?.returns.r1m} />
+                <RetCell v={r.summary?.returns.r6m} />
+                <RetCell v={r.summary?.returns.r1y} />
+                <RetCell v={r.summary?.returns.r3y} />
+                <RetCell v={r.summary?.returns.r5y} />
+                <td><CompareBox code={r.code} compare={compare} /></td>
+                <td onClick={(e) => { e.stopPropagation(); remove(r.code) }}>
+                  <button className="iconbtn" title="Remove from watchlist" aria-label={`Remove ${r.summary?.name ?? `scheme ${r.code}`} from the watchlist`}>
+                    <Star fill="var(--accent)" color="var(--accent)" size={15} />
+                  </button>
+                </td>
+              </tr>
+            )
+          })}
         </tbody>
       </table>
+      </div>
       <p className="small muted" style={{ padding: '8px 10px' }}>
-        1Y/3Y/5Y are annualized (CAGR); 1M/6M are absolute. Sorted by 1Y return. Cached NAVs revalidate after 6h, on window focus, and on Refresh.
+        1Y/3Y/5Y are annualized (CAGR); 1M/6M are absolute. Sorted by 1Y return. A period reads n/a when the fund has no NAV from its start. Cached NAVs revalidate after 6h, on window focus, and on Refresh.
       </p>
     </div>
   )
@@ -293,24 +295,36 @@ function WatchlistTab({ onOpen, onExplore, compare }: { onOpen: (code: number) =
 
 // ---------------- New listings (auto-discovery of newly tracked schemes) ----------------
 function NewListingsTab({ onOpen, compare }: { onOpen: (code: number) => void; compare: Compare }) {
-  const [scan, setScan] = useState<NewScanResult | null>(() => loadLastScan())
+  const [scan, setScan] = useState<NewScanResult | null>(loadLastScan)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const alive = useRef(true)
 
+  // A scan that is already running is joined, not repeated, so pressing the button
+  // twice or coming back to this tab mid-scan cannot start a second download.
   const runScan = useCallback(() => {
     setBusy(true)
     setError(null)
     scanNewSchemes()
-      .then(setScan)
-      .catch((e) => setError(String(e.message ?? e)))
-      .finally(() => setBusy(false))
+      .then((result) => {
+        if (alive.current) setScan(result)
+      })
+      .catch((e: unknown) => {
+        if (alive.current) setError(reason(e))
+      })
+      .finally(() => {
+        if (alive.current) setBusy(false)
+      })
   }, [])
 
-  // Auto-scan weekly once a baseline exists.
+  // On opening: wait for a scan left running, or run the weekly one once a baseline exists.
   useEffect(() => {
-    if (scan && newScanStale() && !busy) runScan()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    alive.current = true
+    if (scanRunning() || (loadLastScan() !== null && newScanStale())) runScan()
+    return () => {
+      alive.current = false
+    }
+  }, [runScan])
 
   return (
     <div className="card">
@@ -323,25 +337,25 @@ function NewListingsTab({ onOpen, compare }: { onOpen: (code: number) => void; c
         </button>
       </div>
       <p className="card-sub">
-        Downloads the full AMFI scheme universe (~8 MB) and diffs it against the last scan, so funds appear here automatically once AMFI starts
-        tracking them. Runs automatically about once a week; scan manually anytime.
+        Downloads the full AMFI scheme list and compares it with the last scan, so a fund appears here once AMFI starts tracking it. After the
+        first scan it runs when you open this tab, at most once a week, and you can scan by hand at any time.
       </p>
-      {error && <div className="small red">{error}, check your internet connection.</div>}
-      {busy && <BusyRow label="Downloading the AMFI scheme list and diffing…" />}
+      {error && <div className="small red">{error}</div>}
+      {busy && <BusyRow label="Downloading the AMFI scheme list and comparing…" />}
       {!busy && !scan && (
         <EmptyState
           title="No baseline yet"
-          sub="Run the first scan to record today's scheme universe. From the next scan onward, anything newly tracked shows up here."
+          sub="Run the first scan to record today's scheme list. From the next scan onward, anything newly tracked shows up here."
           action={<button className="btn primary" onClick={runScan}>Run first scan</button>}
         />
       )}
       {!busy && scan && (
         <>
           <p className="small muted">
-            Last scan {fmtDay(new Date(scan.scannedAt).toISOString().slice(0, 10))} {fmtTime(scan.scannedAt)} · tracking {scan.total.toLocaleString()} schemes
+            Last scan {fmtDateTime(scan.scannedAt)} · tracking {fmtNum(scan.total, 0)} schemes
             {scan.baseline
               ? ' · baseline recorded, new listings will appear from the next scan.'
-              : ` · ${scan.newSchemes.length === 0 ? 'no new schemes since the previous scan' : `${scan.newSchemes.length} new since previous scan (was ${scan.prevTotal.toLocaleString()})`}.`}
+              : ` · ${scan.newSchemes.length === 0 ? 'no new schemes since the previous scan' : `${scan.newSchemes.length} new since previous scan (was ${fmtNum(scan.prevTotal, 0)})`}.`}
           </p>
           {scan.newSchemes.map((r) => (
             <div key={r.schemeCode} className="mf-row" style={{ gridTemplateColumns: '1fr auto' }} onClick={() => onOpen(r.schemeCode)}>
@@ -383,53 +397,77 @@ function RetCell({ v }: { v?: number }) {
 }
 
 // ---------------- Explore ----------------
-function ExploreTab({ onOpen, compare }: { onOpen: (code: number) => void; compare: Compare }) {
-  const [data, setData] = useState<Record<string, ExploreRow[]>>(() => loadExploreCache() ?? {})
-  const [loadingKeys, setLoadingKeys] = useState<Set<string>>(new Set())
-  const [started, setStarted] = useState(false)
+/** How many funds each category card lists. */
+const TOP_N = 5
 
-  const loadAll = (force = false) => {
-    setStarted(true)
-    try {
-      localStorage.setItem('munora-mf-explore-armed', '1')
-    } catch {
-      /* ignore */
-    }
-    EXPLORE_CATEGORIES.forEach((cat) => {
-      if (!force && data[cat.key]?.length) return
-      setLoadingKeys((cur) => new Set(cur).add(cat.key))
-      exploreCategory(cat)
-        .then((rows) =>
-          setData((cur) => {
-            const next = { ...cur, [cat.key]: rows }
-            saveExploreCache(next)
-            return next
-          }),
-        )
-        .catch(() => setData((cur) => ({ ...cur, [cat.key]: cur[cat.key] ?? [] })))
-        .finally(() =>
-          setLoadingKeys((cur) => {
-            const next = new Set(cur)
-            next.delete(cat.key)
-            return next
-          }),
-        )
+const without = <T,>(record: Record<string, T>, key: string): Record<string, T> =>
+  Object.fromEntries(Object.entries(record).filter(([k]) => k !== key))
+
+/** What a category card says under its list: how many funds were ranked, and when. */
+function screenNote(r: ExploreResult): string {
+  const noYearAgo = r.candidates - r.ranked - r.failed
+  const parts = [`Ranked ${r.ranked} of ${r.candidates} live Direct-Growth funds`]
+  if (noYearAgo > 0) parts.push(`${noYearAgo} ${noYearAgo === 1 ? 'has' : 'have'} no NAV from a year ago`)
+  if (r.failed > 0) parts.push(`${r.failed} could not be checked`)
+  return `${parts.join('; ')}. Screened ${fmtWhen(r.fetchedAt)}.`
+}
+
+function ExploreTab({ onOpen, compare }: { onOpen: (code: number) => void; compare: Compare }) {
+  const [data, setData] = useState<Record<string, ExploreResult>>(loadExploreCache)
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [progress, setProgress] = useState<Record<string, { checked: number; total: number }>>({})
+  const [loading, setLoading] = useState<ReadonlySet<string>>(() => new Set<string>())
+  const [started, setStarted] = useState(() => exploreArmed() || Object.keys(data).length > 0)
+  const alive = useRef(true)
+  // Categories being screened right now. A ref, so a second request for one that is
+  // already running is dropped at once instead of after the next render.
+  const running = useRef(new Set<string>())
+
+  const run = (cat: ExploreCategory, force: boolean) => {
+    if (running.current.has(cat.key)) return
+    running.current.add(cat.key)
+    setLoading(new Set(running.current))
+    setErrors((cur) => without(cur, cat.key))
+    exploreCategory(cat, TOP_N, force, (checked, total) => {
+      if (alive.current) setProgress((cur) => ({ ...cur, [cat.key]: { checked, total } }))
     })
+      .then((result) => {
+        // A screen with funds left unchecked is shown but not kept, so the next visit
+        // tries those again. Saved from here, not from state, so it is kept even if
+        // the tab was closed while it loaded.
+        if (result.failed === 0) saveExploreCache({ ...loadExploreCache(), [cat.key]: result })
+        if (alive.current) setData((cur) => ({ ...cur, [cat.key]: result }))
+      })
+      .catch((e: unknown) => {
+        if (alive.current) setErrors((cur) => ({ ...cur, [cat.key]: reason(e) }))
+      })
+      .finally(() => {
+        running.current.delete(cat.key)
+        if (!alive.current) return
+        setLoading(new Set(running.current))
+        setProgress((cur) => without(cur, cat.key))
+      })
   }
 
+  /** Screen every category that has no list yet or whose list is over a day old; all of them when forced. */
+  const loadAll = (force: boolean) => {
+    armExplore()
+    setStarted(true)
+    for (const cat of EXPLORE_CATEGORIES) {
+      const have = data[cat.key]
+      if (force || !have || exploreStale(have)) run(cat, force)
+    }
+  }
+
+  // Once Explore has been used on this device it keeps itself current: lists older
+  // than a day are screened again on opening, and stay on screen until the new ones land.
   useEffect(() => {
-    if (Object.keys(data).length > 0) {
-      setStarted(true)
-      return
+    alive.current = true
+    if (exploreArmed()) loadAll(false)
+    return () => {
+      alive.current = false
     }
-    // Cache expired (24h) but the user has used Explore before → refresh automatically.
-    let armed = false
-    try {
-      armed = localStorage.getItem('munora-mf-explore-armed') === '1'
-    } catch {
-      /* ignore */
-    }
-    if (armed) loadAll()
+    // Runs once on opening; loadAll only reads what was loaded from the cache.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -438,9 +476,9 @@ function ExploreTab({ onOpen, compare }: { onOpen: (code: number) => void; compa
       <div className="card">
         <EmptyState
           title="Explore top funds by category"
-          sub="Loads live NAV data for ~60 popular schemes across 9 categories (index, flexi cap, ELSS, liquid, gold…) and ranks them by 1-year return. Takes ~10 seconds on first load, then cached for 24h."
+          sub="Screens every live Direct-Growth fund AMFI lists in 9 categories (index, flexi cap, large, mid and small cap, ELSS, aggressive hybrid, liquid, gold) and ranks each by 1-year return. The first load checks about 350 funds one after another, downloads a little over 1 MB and takes a minute or two. After that a daily refresh takes a few seconds."
           action={
-            <button className="btn primary" onClick={() => loadAll()}>
+            <button className="btn primary" onClick={() => loadAll(false)}>
               Load fund data
             </button>
           }
@@ -448,44 +486,63 @@ function ExploreTab({ onOpen, compare }: { onOpen: (code: number) => void; compa
       </div>
     )
 
+  const newest = Object.values(data).reduce((acc, r) => (r.asOf > acc ? r.asOf : acc), '')
+
   return (
     <>
       <div className="row">
         <span className="small muted">
-          Top 5 per category by trailing 1Y return · Direct-Growth plans preferred · re-screened live daily, so newly tracked funds rank in automatically
+          Top {TOP_N} in each category by 1-year return up to each fund's latest NAV. Live Direct-Growth plans only, screened from AMFI's full list
+          {newest ? `, which runs to ${fmtDay(newest)}` : ''}.
         </span>
         <div className="spacer" />
-        <button className="btn small" onClick={() => loadAll(true)} disabled={loadingKeys.size > 0}>
+        <button className="btn small" onClick={() => loadAll(true)} disabled={loading.size > 0}>
           <RefreshCw size={13} /> Refresh
         </button>
       </div>
       <div className="grid2">
-        {EXPLORE_CATEGORIES.map((cat) => (
-          <div className="card" key={cat.key} style={{ padding: '12px 14px' }}>
-            <div className="card-title">
-              {cat.title}
-              <span className="small muted" style={{ fontWeight: 500 }}>
-                {cat.note}
-              </span>
-            </div>
-            {loadingKeys.has(cat.key) && <BusyRow label="Fetching NAV histories…" />}
-            {!loadingKeys.has(cat.key) && (data[cat.key]?.length ?? 0) === 0 && <div className="small muted" style={{ padding: 6 }}>Couldn't load, try Refresh.</div>}
-            {data[cat.key]?.map((r, i) => (
-              <div key={r.code} className="mf-row" onClick={() => onOpen(r.code)}>
-                <span style={{ minWidth: 0 }}>
-                  <div className="f-name">
-                    <span className="muted" style={{ marginRight: 6 }}>{i + 1}.</span>
-                    {r.name}
-                  </div>
-                  <div className="f-sub">{r.fundHouse}</div>
+        {EXPLORE_CATEGORIES.map((cat) => {
+          const result = data[cat.key]
+          const busy = loading.has(cat.key)
+          const error = errors[cat.key]
+          const step = progress[cat.key]
+          return (
+            <div className="card" key={cat.key} style={{ padding: '12px 14px' }}>
+              <div className="card-title">
+                {cat.title}
+                <span className="small muted" style={{ fontWeight: 500 }}>
+                  {cat.note}
                 </span>
-                <span className="small num muted" style={{ textAlign: 'right' }}>{fmtInr(r.returns.latest)}</span>
-                <span className={`ret ${(r.returns.r1y ?? 0) >= 0 ? 'pos' : 'neg'}`}>{fmtRet(r.returns.r1y)}</span>
-                <CompareBox code={r.code} compare={compare} />
               </div>
-            ))}
-          </div>
-        ))}
+              {busy && <BusyRow label={step && step.total > 0 ? `Checked ${step.checked} of ${step.total} funds…` : 'Loading the fund list…'} />}
+              {error && (
+                <div className="small red" style={{ padding: 6 }}>
+                  {error}
+                  {result ? ` Showing the list from ${fmtWhen(result.fetchedAt)}.` : ''}
+                </div>
+              )}
+              {!busy && !error && !result && <div className="small muted" style={{ padding: 6 }}>Not loaded yet. Press Refresh.</div>}
+              {result && result.rows.length === 0 && (
+                <div className="small muted" style={{ padding: 6 }}>No fund in this category has a NAV from a year ago, so none can be ranked.</div>
+              )}
+              {result?.rows.map((r, i) => (
+                <div key={r.code} className="mf-row" onClick={() => onOpen(r.code)}>
+                  <span style={{ minWidth: 0 }}>
+                    <div className="f-name">
+                      <span className="muted" style={{ marginRight: 6 }}>{i + 1}.</span>
+                      {r.name}
+                    </div>
+                    <div className="f-sub">{r.fundHouse} · NAV {fmtDayShort(r.returns.latestDate)}</div>
+                  </span>
+                  <span className="small num muted" style={{ textAlign: 'right' }}>{fmtInr(r.returns.latest)}</span>
+                  <span className={`ret ${(r.returns.r1y ?? 0) >= 0 ? 'pos' : 'neg'}`}>{fmtRet(r.returns.r1y)}</span>
+                  <CompareBox code={r.code} compare={compare} />
+                </div>
+              ))}
+              {result && <div className="small muted" style={{ padding: '8px 6px 0' }}>{screenNote(result)}</div>}
+            </div>
+          )
+        })}
       </div>
     </>
   )
@@ -512,6 +569,7 @@ const WINDOWS: { key: string; label: string; months: number | null }[] = [
 function FundModal({ code, onClose }: { code: number; onClose: () => void }) {
   const store = useStore()
   const { mutate } = useStoreCtx()
+  const today = useToday()
   const [scheme, setScheme] = useState<MfScheme | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [win, setWin] = useState('1y')
@@ -522,7 +580,7 @@ function FundModal({ code, onClose }: { code: number; onClose: () => void }) {
     setError(null)
     getScheme(code)
       .then((s) => alive && setScheme(s))
-      .catch((e) => alive && setError(String(e.message ?? e)))
+      .catch((e: unknown) => alive && setError(reason(e)))
     return () => {
       alive = false
     }
@@ -532,7 +590,7 @@ function FundModal({ code, onClose }: { code: number; onClose: () => void }) {
   const toggleWatch = () =>
     mutate((d) => {
       const cur = d.investing?.mfWatchlist ?? []
-      d.investing = { mfWatchlist: cur.includes(code) ? cur.filter((c) => c !== code) : [...cur, code] }
+      d.investing = { ...d.investing, mfWatchlist: cur.includes(code) ? cur.filter((c) => c !== code) : [...cur, code] }
     })
 
   const returns = useMemo(() => (scheme ? computeReturns(scheme) : null), [scheme])
@@ -541,16 +599,13 @@ function FundModal({ code, onClose }: { code: number; onClose: () => void }) {
     if (!scheme || scheme.navs.length === 0) return []
     const months = WINDOWS.find((w) => w.key === win)?.months
     const last = scheme.navs[scheme.navs.length - 1].date
-    let from = scheme.navs[0].date
-    if (months) {
-      const [y, m, d] = last.split('-').map(Number)
-      const total = y * 12 + (m - 1) - months
-      from = `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`
-    }
-    return sampleNavs(scheme.navs, from)
+    return sampleNavs(scheme.navs, months ? shiftMonths(last, -months) : scheme.navs[0].date)
   }, [scheme, win])
 
   const chartUp = chart.length > 1 && chart[chart.length - 1].nav >= chart[0].nav
+  const hasNav = !!returns?.latestDate
+  // Measured against today alone: this is one fund, with no list to compare it to.
+  const stopped = hasNav && navFreshness(returns.latestDate, returns.latestDate, today) === 'stopped'
 
   return (
     <Modal
@@ -580,29 +635,40 @@ function FundModal({ code, onClose }: { code: number; onClose: () => void }) {
               </>
             )}
           </div>
+          {stopped && (
+            <div className="small red" style={{ marginBottom: 12 }}>
+              No NAV since {fmtDay(returns.latestDate)}. This scheme has stopped publishing: it may have merged, matured or been wound up, and the figures below end on that date.
+            </div>
+          )}
           <div className="stat-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(92px, 1fr))', gap: 8, marginBottom: 14 }}>
-            <MiniStat label={`NAV · ${scheme.navs.length ? monthLabel(monthKey(returns.latestDate)) : ''}`} value={fmtInr(returns.latest)} />
+            <MiniStat label={hasNav ? `NAV · ${fmtDayShort(returns.latestDate)}` : 'NAV'} value={hasNav ? fmtInr(returns.latest) : 'n/a'} />
             <MiniStat label="1M" value={fmtRet(returns.r1m)} tone={returns.r1m} />
             <MiniStat label="6M" value={fmtRet(returns.r6m)} tone={returns.r6m} />
             <MiniStat label="1Y (CAGR)" value={fmtRet(returns.r1y)} tone={returns.r1y} />
             <MiniStat label="3Y (CAGR)" value={fmtRet(returns.r3y)} tone={returns.r3y} />
             <MiniStat label="5Y (CAGR)" value={fmtRet(returns.r5y)} tone={returns.r5y} />
           </div>
-          <div className="row between" style={{ marginBottom: 6 }}>
-            <span className="small muted">NAV history</span>
-            <Seg options={WINDOWS.map((w) => ({ key: w.key, label: w.label }))} value={win} onChange={setWin} />
-          </div>
-          <div style={{ height: 260 }}>
-            <ResponsiveContainer>
-              <LineChart data={chart} margin={{ top: 6, right: 8 }}>
-                <CartesianGrid vertical={false} stroke="var(--border-soft)" />
-                <XAxis dataKey="date" tickFormatter={(d) => monthLabel(monthKey(String(d)), true)} tickLine={false} axisLine={false} minTickGap={42} />
-                <YAxis tickFormatter={(v) => `₹${Number(v) >= 1000 ? `${(Number(v) / 1000).toFixed(1)}k` : Number(v).toFixed(0)}`} tickLine={false} axisLine={false} width={58} domain={['auto', 'auto']} />
-                <Tooltip contentStyle={chartTooltipStyle} formatter={(v: TooltipValue) => [fmtInr(tv(v)), 'NAV']} labelFormatter={(d) => String(d)} />
-                <Line dataKey="nav" stroke={chartUp ? '#2F9E44' : '#E03131'} strokeWidth={2.2} dot={false} />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+          {hasNav ? (
+            <>
+              <div className="row between" style={{ marginBottom: 6 }}>
+                <span className="small muted">NAV history</span>
+                <Seg options={WINDOWS.map((w) => ({ key: w.key, label: w.label }))} value={win} onChange={setWin} />
+              </div>
+              <div style={{ height: 260 }}>
+                <ResponsiveContainer>
+                  <LineChart data={chart} margin={{ top: 6, right: 8 }}>
+                    <CartesianGrid vertical={false} stroke="var(--border-soft)" />
+                    <XAxis dataKey="date" tickFormatter={(d) => monthLabel(monthKey(String(d)), true)} tickLine={false} axisLine={false} minTickGap={42} />
+                    <YAxis tickFormatter={(v) => `₹${Number(v) >= 1000 ? `${(Number(v) / 1000).toFixed(1)}k` : Number(v).toFixed(0)}`} tickLine={false} axisLine={false} width={58} domain={['auto', 'auto']} />
+                    <Tooltip contentStyle={chartTooltipStyle} formatter={(v: TooltipValue) => [fmtInr(tv(v)), 'NAV']} labelFormatter={(d) => String(d)} />
+                    <Line dataKey="nav" stroke={chartUp ? '#2F9E44' : '#E03131'} strokeWidth={2.2} dot={false} />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            </>
+          ) : (
+            <div className="small muted">AMFI has not published a NAV for this scheme, so there is no history to chart.</div>
+          )}
         </>
       )}
     </Modal>

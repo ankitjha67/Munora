@@ -2,9 +2,21 @@
 // two earners, a primary home (1418 Linden Ave), a rental (412 Maple St),
 // ~21 months of history ending today, ≈$790k net worth.
 
-import type { Account, BalancePoint, Category, CategoryGroup, Store, Transaction } from './types'
-import { addMonths, eachMonth, monthEndISO, monthKey, todayISO } from './dates'
+import type { Account, BalancePoint, Category, CategoryGroup, Holding, Plan, Property, RecurringInvestment, Store, Transaction } from './types'
+import { eachMonth, monthEndISO, monthKey, todayISO } from './dates'
 import { seedFxTable } from './fx'
+import { daysBetween, dueDates, earlierInstalments } from './recurring'
+
+// ---------- demo positions ----------
+// Share of the brokerage account, the closing price on the day this list was written,
+// the close before it, and the gain on what was paid. Whole shares are bought with
+// each share of the account; what is left over sits in cash.
+const DEMO_POSITIONS: { symbol: string; name: string; share: number; price: number; prevClose: number; gain: number }[] = [
+  { symbol: 'VTI', name: 'Vanguard Total Stock Market ETF', share: 0.5, price: 359.52, prevClose: 362.76, gain: 0.31 },
+  { symbol: 'VXUS', name: 'Vanguard Total International Stock ETF', share: 0.2, price: 77.57, prevClose: 77.97, gain: 0.14 },
+  { symbol: 'BND', name: 'Vanguard Total Bond Market ETF', share: 0.15, price: 70.65, prevClose: 70.66, gain: 0.02 },
+  { symbol: 'AAPL', name: 'Apple Inc.', share: 0.1, price: 339.98, prevClose: 343.4, gain: 0.48 },
+]
 
 // ---------- deterministic RNG ----------
 function mulberry32(seed: number) {
@@ -18,7 +30,10 @@ function mulberry32(seed: number) {
   }
 }
 
-const rnd = mulberry32(20260927)
+const SEED = 20260927
+// Re-seeded at the start of every build, so the demo is the same household each time
+// it is loaded rather than a different one on every "Reset to demo data".
+let rnd = mulberry32(SEED)
 const between = (a: number, b: number) => a + rnd() * (b - a)
 const money = (a: number, b: number) => Math.round(between(a, b) * 100) / 100
 const int = (a: number, b: number) => Math.floor(between(a, b + 0.999))
@@ -35,6 +50,8 @@ const dateOf = (month: string, day: number) => {
 }
 
 export function buildDemoStore(): Store {
+  rnd = mulberry32(SEED)
+  txSeq = 0
   const today = todayISO()
   const thisMonth = monthKey(today)
   const months = eachMonth('2025-01', thisMonth)
@@ -70,8 +87,8 @@ export function buildDemoStore(): Store {
     { id: 'grp_health', name: 'Health', kind: 'expense', color: '#EF4444' },
     { id: 'grp_travel', name: 'Travel', kind: 'expense', color: '#06B6D4' },
     { id: 'grp_lifestyle', name: 'Lifestyle', kind: 'expense', color: '#64748B' },
-    { id: 'grp_linden', name: '1418 Linden Ave', kind: 'expense', color: '#3B82F6', propertyId: 'prp_linden' },
-    { id: 'grp_maple', name: '412 Maple St', kind: 'expense', color: '#6366F1', propertyId: 'prp_maple' },
+    { id: 'grp_linden', name: '1418 Linden Ave', kind: 'expense', color: '#3B82F6' },
+    { id: 'grp_maple', name: '412 Maple St', kind: 'expense', color: '#6366F1' },
   ]
 
   const cat = (id: string, groupId: string, name: string): Category => ({ id, groupId, name })
@@ -122,9 +139,31 @@ export function buildDemoStore(): Store {
     { id: 'tag_vacation26', name: 'Summer trip 2026' },
   ]
 
-  const properties = [
-    { id: 'prp_linden', name: '1418 Linden Ave', valuationAccountId: 'acc_linden', mortgageAccountId: 'acc_mort_linden', expenseGroupId: 'grp_linden' },
-    { id: 'prp_maple', name: '412 Maple St', valuationAccountId: 'acc_maple', mortgageAccountId: 'acc_mort_maple', incomeCategoryId: 'cat_rent_maple', expenseGroupId: 'grp_maple' },
+  // What each home cost and when, so the demo shows appreciation and yearly growth.
+  const properties: Property[] = [
+    {
+      id: 'prp_linden',
+      name: '1418 Linden Ave',
+      valuationAccountId: 'acc_linden',
+      mortgageAccountId: 'acc_mort_linden',
+      expenseGroupId: 'grp_linden',
+      purchasePrice: 418000,
+      purchaseDate: '2019-06-14',
+      area: 2150,
+      areaUnit: 'sqft',
+    },
+    {
+      id: 'prp_maple',
+      name: '412 Maple St',
+      valuationAccountId: 'acc_maple',
+      mortgageAccountId: 'acc_mort_maple',
+      incomeCategoryId: 'cat_rent_maple',
+      expenseGroupId: 'grp_maple',
+      purchasePrice: 252000,
+      purchaseDate: '2021-03-22',
+      area: 1480,
+      areaUnit: 'sqft',
+    },
   ]
 
   // ---------- transactions ----------
@@ -343,6 +382,32 @@ export function buildDemoStore(): Store {
   withHist('acc_linden', history(492000, (p) => p * (1 + between(-0.001, 0.004))))
   withHist('acc_maple', history(296000, (p) => p * (1 + between(-0.001, 0.004))))
 
+  // ---------- what the brokerage holds ----------
+  // Positions that add up, to the cent, to the account's latest balance at the prices
+  // recorded here, so the demo reads the same with no connection. The first price
+  // refresh replaces them with live quotes and the balance then follows the market.
+  const brokerage = accounts.find((a) => a.id === 'acc_brokerage')!
+  const brokerageValue = brokerage.balanceHistory![brokerage.balanceHistory!.length - 1].balance
+  let uninvested = brokerageValue
+  const holdings: Holding[] = DEMO_POSITIONS.map((pos) => {
+    const quantity = Math.floor((brokerageValue * pos.share) / pos.price)
+    const value = quantity * pos.price
+    uninvested -= value
+    return {
+      id: `hld_${pos.symbol.toLowerCase()}`,
+      accountId: brokerage.id,
+      kind: 'security',
+      symbol: pos.symbol,
+      name: pos.name,
+      quantity,
+      currency: 'USD',
+      costBasis: Math.round((value / (1 + pos.gain)) * 100) / 100,
+      price: pos.price,
+      prevClose: pos.prevClose,
+    }
+  })
+  holdings.push({ id: 'hld_cash', accountId: brokerage.id, kind: 'cash', symbol: '', name: 'Settlement fund', quantity: Math.round(uninvested * 100) / 100, currency: 'USD' })
+
   // loans amortize: balance is negative, payment reduces it by the principal portion
   const amort = (start: number, payment: number, ratePct: number, escrow = 0) =>
     history(-start, (p) => {
@@ -390,18 +455,108 @@ export function buildDemoStore(): Store {
     }
   }
 
+  // Three goals, each paid for by accounts of its own, with target months that stay the
+  // same distance ahead however late the demo is opened.
+  const year = +today.slice(0, 4)
+  const created = Date.UTC(2025, 0, 1)
+  const plans: Plan[] = [
+    {
+      id: 'plan_college',
+      name: "Riya's college fund",
+      kind: 'education',
+      targetAmount: 120000,
+      targetDate: `${year + 9}-08`,
+      monthlyContribution: 450,
+      inflateTarget: true,
+      accountIds: ['acc_529'],
+      funds: [],
+      profileId: 'prof_child',
+      notes: 'Four years of in-state tuition in today\'s money.',
+      createdAt: created,
+    },
+    {
+      id: 'plan_retire',
+      name: 'Retire at 60',
+      kind: 'retirement',
+      targetAmount: 3000000,
+      targetDate: `${year + 22}-01`,
+      monthlyContribution: 2400,
+      expectedReturn: 0.07,
+      accountIds: ['acc_401k_a', 'acc_401k_j', 'acc_roth'],
+      funds: [],
+      createdAt: created + 1,
+    },
+    {
+      id: 'plan_remodel',
+      name: 'Kitchen remodel',
+      kind: 'home',
+      targetAmount: 150000,
+      targetDate: `${year + 2}-06`,
+      monthlyContribution: 1500,
+      expectedReturn: 0.039,
+      accountIds: ['acc_savings'],
+      funds: [],
+      createdAt: created + 2,
+    },
+  ]
+
+  // ---------- recurring investments ----------
+  // What the household puts in on a schedule: the amounts the balance histories above
+  // grow by each month. Everything up to today is on record as an estimate, because
+  // the balances and the holdings already include it. Instalments that fall due after
+  // today are added by the app as they come.
+  const contribution = (id: string, accountId: string, name: string, amount: number, order: number): RecurringInvestment => {
+    const rec: RecurringInvestment = { id, accountId, kind: 'cash', symbol: '', name, currency: 'USD', amount, amountAsOf: '2025-01-01', frequency: 'monthly', startDate: '2025-01-01', settledThrough: today, instalments: [], createdAt: created + order }
+    rec.instalments = earlierInstalments(rec, [], today).instalments
+    return rec
+  }
+  const vti = DEMO_POSITIONS[0]
+  const etf: RecurringInvestment = {
+    id: 'rec_vti',
+    accountId: brokerage.id,
+    kind: 'security',
+    symbol: vti.symbol,
+    name: vti.name,
+    currency: 'USD',
+    amount: 500,
+    amountAsOf: '2025-01-05',
+    frequency: 'monthly',
+    startDate: '2025-01-05',
+    holdingId: `hld_${vti.symbol.toLowerCase()}`,
+    settledThrough: today,
+    instalments: [],
+    createdAt: created,
+  }
+  // Prices for those estimates: a steady climb to the price recorded above, with a wobble.
+  const climb = dueDates(etf, etf.startDate, today).map((date, i) => ({
+    date,
+    price: Math.round((vti.price / Math.pow(1.13, daysBetween(date, today) / 365.25)) * (1 + 0.03 * Math.sin(i * 1.9)) * 100) / 100,
+  }))
+  etf.instalments = earlierInstalments(etf, climb, today, vti.price).instalments
+  const recurring: RecurringInvestment[] = [
+    etf,
+    contribution('rec_401k_a', 'acc_401k_a', 'Payroll contribution and match', 1150, 1),
+    contribution('rec_401k_j', 'acc_401k_j', 'Payroll contribution and match', 780, 2),
+    contribution('rec_roth', 'acc_roth', 'Monthly Roth contribution', 250, 3),
+    contribution('rec_529', 'acc_529', 'Monthly 529 contribution', 300, 4),
+  ]
+
   return {
     schemaVersion: 2,
     settings: { currencyCode: 'USD', appName: 'Munora', onboarded: true, region: 'US', theme: 'system' },
     profiles,
     households,
     importRules: [],
-    fx: seedFxTable(Date.now()),
+    // Stamped as never fetched, so live rates replace these on the first launch online.
+    fx: seedFxTable(0),
     accounts,
     categoryGroups: groups,
     categories,
     tags,
     properties,
     transactions: txns.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)),
+    holdings,
+    recurring,
+    plans,
   }
 }
