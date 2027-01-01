@@ -95,10 +95,14 @@ jobs:
           KEYEOF
       - run: chmod +x gradlew && ./gradlew assembleRelease --console=plain
         working-directory: app/android
+      - name: Rename APK
+        run: |
+          cd app/android/app/build/outputs/apk/release
+          mv app-release.apk Munora-${{ github.ref_name }}.apk || true
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: app/android/app/build/outputs/apk/release/*.apk
+          path: app/android/app/build/outputs/apk/release/Munora-*.apk
           if-no-files-found: error
 
   # ── iOS IPA ──────────────────────────────────────────────────
@@ -134,11 +138,11 @@ jobs:
           cp -r App.app Payload/
           cd ..
           zip -r Munora.ipa Applications/Payload
-          mv Munora.ipa "$GITHUB_WORKSPACE/app/Munora.ipa"
+          mv Munora.ipa "$GITHUB_WORKSPACE/app/Munora-${{ github.ref_name }}.ipa"
       - uses: actions/upload-artifact@v4
         with:
           name: ios-ipa
-          path: app/Munora.ipa
+          path: app/Munora-*.ipa
           if-no-files-found: warn
 
   # ── Publish to GitHub Release ────────────────────────────────
