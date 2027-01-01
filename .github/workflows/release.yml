@@ -49,6 +49,8 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - run: npm ci
         working-directory: app
+      - run: node node_modules/electron/install.js
+        working-directory: app
       - run: npm run build
         working-directory: app
       - run: npx electron-builder --mac --publish never
