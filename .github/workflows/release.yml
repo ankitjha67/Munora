@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: '22'
+  JAVA_VERSION: '21'
+
+jobs:
+  # ── Windows EXE ──────────────────────────────────────────────
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+        working-directory: app
+      - run: node node_modules/electron/install.js
+        working-directory: app
+      - run: npm run build
+        working-directory: app
+      - run: npx electron-builder --win --publish never
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: app/release/*.exe
+          if-no-files-found: error
+
+  # ── macOS DMG ────────────────────────────────────────────────
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+        working-directory: app
+      - run: npm run build
+        working-directory: app
+      - run: npx electron-builder --mac --publish never
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: |
+            app/release/*.dmg
+            app/release/*.zip
+          if-no-files-found: error
+
+  # ── Android APK ──────────────────────────────────────────────
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+      - run: npm ci
+        working-directory: app
+      - run: npm run build
+        working-directory: app
+      - run: npx cap sync android
+        working-directory: app
+      - name: Decode keystore
+        run: echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > app/android/app/nestworth-release.jks
+      - name: Write key.properties
+        run: |
+          cat > app/android/key.properties <<KEYEOF
+          storeFile=nestworth-release.jks
+          storePassword=${{ secrets.ANDROID_STORE_PASSWORD }}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEYEOF
+      - run: chmod +x gradlew && ./gradlew assembleRelease --console=plain
+        working-directory: app/android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: app/android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+  # ── iOS IPA ──────────────────────────────────────────────────
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+        working-directory: app
+      - run: npm run build
+        working-directory: app
+      - run: npx cap sync ios
+        working-directory: app
+      - name: Build unsigned IPA
+        run: |
+          cd app/ios/App
+          xcodebuild -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/Munora.xcarchive \
+            archive \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Package IPA
+        run: |
+          cd app/ios/App/build/Munora.xcarchive/Products/Applications
+          mkdir -p Payload
+          cp -r App.app Payload/
+          cd ..
+          zip -r Munora.ipa Applications/Payload
+          mv Munora.ipa "$GITHUB_WORKSPACE/app/Munora.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: app/Munora.ipa
+          if-no-files-found: warn
+
+  # ── Publish to GitHub Release ────────────────────────────────
+  publish:
+    needs: [windows, macos, android, ios]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: List artifacts
+        run: find artifacts -type f | sort
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/windows-installer/*.exe
+            artifacts/macos-dmg/*.dmg
+            artifacts/macos-dmg/*.zip
+            artifacts/android-apk/*.apk
+            artifacts/ios-ipa/*.ipa
+          fail_on_unmatched_files: false

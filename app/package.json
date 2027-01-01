@@ -4,6 +4,7 @@
   "version": "0.2.0",
   "description": "Munora, a local-first household finance dashboard for Windows",
   "private": true,
+  "author": "Ankit Jha",
   "repository": {
     "type": "git",
     "url": "https://github.com/ankitjha67/Munora.git"
@@ -23,8 +24,11 @@
     "icon": "node scripts/make-icon.mjs",
     "mobile:assets": "node scripts/make-mobile-assets.mjs && npx --yes @capacitor/assets@3 generate --android --iconBackgroundColor \"#4F46E5\" --splashBackgroundColor \"#4F46E5\"",
     "dist": "npm run build && electron-builder --win",
+    "dist:mac": "npm run build && electron-builder --mac",
+    "dist:all": "npm run build && electron-builder --win --mac",
     "cap:sync": "npm run build && cap sync",
     "cap:android": "npm run build && cap sync android && cap open android",
+    "cap:ios": "npm run build && cap sync ios && cap open ios",
     "prebuild": "node scripts/copy-ocr-assets.mjs",
     "smoke:electron": "npm run build && electron scripts/smoke-electron.cjs",
     "journey": "npm run build && node scripts/journey.mjs",
@@ -41,6 +45,7 @@
     "@capacitor/cli": "^7.6.9",
     "@capacitor/core": "^7.6.9",
     "@capacitor/filesystem": "^7.1.8",
+    "@capacitor/ios": "^7.6.11",
     "@capacitor/status-bar": "^7.0.6",
     "@fontsource-variable/inter": "^5.2.5",
     "@tesseract.js-data/eng": "^1.0.0",
@@ -83,6 +88,28 @@
         "nsis"
       ],
       "icon": "build/icon.png"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "build/icon.png",
+      "category": "public.app-category.finance"
+    },
+    "dmg": {
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
     },
     "nsis": {
       "oneClick": true,

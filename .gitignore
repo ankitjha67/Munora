@@ -27,6 +27,15 @@ app/android/app/src/main/assets/capacitor.config.json
 app/android/app/src/main/assets/capacitor.plugins.json
 app/android/app/release/
 
+# iOS build artifacts and machine-specific config
+app/ios/App/build/
+app/ios/App/Pods/
+app/ios/App/App/public/
+app/ios/App/capacitor.config.json
+app/ios/App/capacitor.plugins.json
+*.xcuserdata
+*.ipa
+
 # Signing material (must never be committed)
 *.keystore
 *.jks

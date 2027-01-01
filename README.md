@@ -6,7 +6,7 @@
 
 **Your whole household, one clear number.**
 
-A local-first personal-finance app for Windows and Android. Your accounts,
+A local-first personal-finance app for Windows, macOS, Android and iOS. Your accounts,
 transactions, investments, loans and property in one place, and every figure stays on
 your own device. No account to create, no server that holds your data.
 
@@ -36,7 +36,9 @@ Grab the latest build from the [**Releases**](../../releases) page:
 | Platform | File | Notes |
 | --- | --- | --- |
 | **Windows** | `Munora Setup <version>.exe` | Download and run the installer. |
+| **macOS** | `Munora-<version>.dmg` | Open the disk image and drag to Applications. |
 | **Android** | `Munora-<version>.apk` | Allow installs from your browser, then open the file. |
+| **iOS** | `Munora-<version>.ipa` | Install via AltStore, Sideloadly or TestFlight. |
 
 Inside the app, **Settings → Updates** checks this repository for newer releases and links
 you straight to the download. It only ever asks GitHub for the latest release number;
@@ -222,6 +224,7 @@ bring and store locally:
 ## Build from source
 
 Requires Node.js 20+. For Android you also need the Android SDK and JDK 21.
+For iOS and macOS builds you need a Mac with Xcode installed.
 
 ```bash
 cd app
@@ -233,9 +236,15 @@ npm run dev
 # Windows installer  ->  app/release/
 npm run dist
 
+# macOS DMG (must run on macOS)
+npm run dist:mac
+
 # Android APK
 npm run build && npx cap sync android
 cd android && ./gradlew assembleDebug   # app/android/app/build/outputs/apk/debug/
+
+# iOS (must run on macOS with Xcode)
+npm run build && npx cap sync ios && npx cap open ios
 ```
 
 Handy scripts:
